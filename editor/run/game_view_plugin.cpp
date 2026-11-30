@@ -533,7 +533,7 @@ void GameView::_instance_starting(int p_idx, List<String> &r_arguments) {
 		return;
 	}
 
-	if (p_idx == 0 && embedded_host.is_null() && embed_on_play && make_floating_on_play && window_wrapper->is_window_available() && !window_wrapper->get_window_enabled() && _get_embed_available() == EMBED_AVAILABLE) {
+	if (p_idx == 0 && embed_on_play && make_floating_on_play && window_wrapper->is_window_available() && !window_wrapper->get_window_enabled() && _get_embed_available() == EMBED_AVAILABLE) {
 		// Set the Floating Window default title. Always considered in DEBUG mode, same as in Window::set_title.
 		String appname = GLOBAL_GET("application/config/name");
 		appname = vformat("%s (DEBUG)", TranslationServer::get_singleton()->translate(appname));
@@ -620,58 +620,6 @@ void GameView::_show_update_window_wrapper() {
 	}
 }
 
-Error GameView::play_custom_scene_embedded(const String &p_scene_path, Control *p_host) {
-#if defined(ANDROID_ENABLED) || defined(MACOS_ENABLED)
-	return ERR_UNAVAILABLE;
-#else
-	GameView *view = singleton;
-	EditorRunBar *run_bar = EditorRunBar::get_singleton();
-	if (!view || !view->is_feature_enabled || view->_get_embed_available() != EMBED_AVAILABLE ||
-			RunInstancesDialog::get_singleton()->get_instance_count() != 1) {
-		return ERR_UNAVAILABLE;
-	}
-	if (run_bar->is_playing() || view->embedded_host.is_valid()) {
-		return ERR_ALREADY_IN_USE;
-	}
-
-	view->embedded_host = p_host->get_instance_id();
-	view->embedded_process = memnew(EmbeddedProcess);
-	view->_configure_embedded_process(p_host, view->embedded_process);
-	p_host->connect(SceneStringName(tree_exiting), callable_mp(view, &GameView::_embedded_host_exiting));
-
-	Error err = run_bar->play_custom_scene_prebuilt(p_scene_path);
-	if (err != OK) {
-		view->_release_embedded_host();
-	}
-	return err;
-#endif
-}
-
-void GameView::_configure_embedded_process(Control *p_parent, EmbeddedProcessBase *p_process) {
-	p_parent->add_child(p_process);
-	p_process->set_anchors_and_offsets_preset(PRESET_FULL_RECT);
-	p_process->connect("embedding_failed", callable_mp(this, &GameView::_embedding_failed));
-	p_process->connect("embedding_completed", callable_mp(this, &GameView::_embedding_completed));
-	p_process->connect("embedded_process_focused", callable_mp(this, &GameView::_embedded_process_focused));
-	p_process->set_custom_minimum_size(Size2i(100, 100));
-}
-
-void GameView::_release_embedded_host() {
-	if (embedded_host.is_null()) {
-		return;
-	}
-	if (Object *host = ObjectDB::get_instance(embedded_host)) {
-		host->disconnect(SceneStringName(tree_exiting), callable_mp(this, &GameView::_embedded_host_exiting));
-	}
-	embedded_process->queue_free();
-	embedded_process = game_dock_process;
-	embedded_host = ObjectID();
-}
-
-void GameView::_embedded_host_exiting() {
-	EditorRunBar::get_singleton()->stop_playing();
-}
-
 void GameView::_play_pressed() {
 	if (!is_feature_enabled) {
 		return;
@@ -682,18 +630,17 @@ void GameView::_play_pressed() {
 		return;
 	}
 
-	const bool custom_host = embedded_host.is_valid();
-	if (!custom_host && !window_wrapper->get_window_enabled()) {
+	if (!window_wrapper->get_window_enabled()) {
 		screen_index_before_start = EditorNode::get_singleton()->get_editor_main_screen()->get_current_tab();
 	}
 
-	if (custom_host || (embed_on_play && _get_embed_available() == EMBED_AVAILABLE)) {
+	if (embed_on_play && _get_embed_available() == EMBED_AVAILABLE) {
 		// It's important to disable the low power mode when unfocused because otherwise
 		// the button in the editor are not responsive and if the user moves the mouse quickly,
 		// the mouse clicks are not registered.
 		EditorNode::get_singleton()->set_unfocused_low_processor_usage_mode_enabled(false);
 		_update_embed_window_size();
-		if (!custom_host && !window_wrapper->get_window_enabled()) {
+		if (!window_wrapper->get_window_enabled()) {
 			EditorDockManager::get_singleton()->force_focus_dock(game_dock);
 			// Reset the normal size of the bottom panel when fully expanded.
 			EditorNode::get_singleton()->get_bottom_panel()->set_expanded(false);
@@ -710,7 +657,7 @@ void GameView::_play_pressed() {
 }
 
 void GameView::_stop_pressed() {
-	if (!is_feature_enabled && !was_feature_disabled_mid_play && embedded_host.is_null()) {
+	if (!is_feature_enabled && !was_feature_disabled_mid_play) {
 		return;
 	}
 
@@ -719,7 +666,6 @@ void GameView::_stop_pressed() {
 
 	EditorNode::get_singleton()->set_unfocused_low_processor_usage_mode_enabled(true);
 	embedded_process->reset();
-	_release_embedded_host();
 	_update_ui();
 
 	if (window_wrapper->get_window_enabled()) {
@@ -745,26 +691,17 @@ void GameView::_embedding_completed() {
 	_attach_script_debugger();
 #endif
 	_update_ui();
-	if (embedded_host.is_null() && make_floating_on_play) {
+	if (make_floating_on_play) {
 		get_window()->set_flag(Window::FLAG_ALWAYS_ON_TOP, bool(GLOBAL_GET("display/window/size/always_on_top")));
 	}
 }
 
 void GameView::_embedding_failed() {
 	state_label->set_text(TTRC("Connection impossible to the game process."));
-	if (embedded_host.is_valid()) {
-		callable_mp(this, &GameView::_stop_failed_embedding).call_deferred(embedded_process->get_instance_id());
-	}
-}
-
-void GameView::_stop_failed_embedding(ObjectID p_process) {
-	if (embedded_host.is_valid() && embedded_process->get_instance_id() == p_process) {
-		EditorRunBar::get_singleton()->stop_playing();
-	}
 }
 
 void GameView::_embedded_process_focused() {
-	if (embedded_host.is_null() && embed_on_play && !window_wrapper->get_window_enabled()) {
+	if (embed_on_play && !window_wrapper->get_window_enabled()) {
 		game_dock->make_visible();
 	}
 }
@@ -1159,9 +1096,6 @@ void GameView::_update_embed_window_size() {
 		embedded_process->set_window_size(size_paused);
 		embedded_process->set_keep_aspect(false);
 
-	} else if (embedded_host.is_valid()) {
-		embedded_process->set_window_size(Size2i());
-		embedded_process->set_keep_aspect(false);
 	} else {
 		if (embed_size_mode == SIZE_MODE_FIXED || embed_size_mode == SIZE_MODE_KEEP_ASPECT) {
 			// The embedded process control will need the desired window size.
@@ -1368,7 +1302,7 @@ void GameView::_notification(int p_what) {
 
 		case NOTIFICATION_WM_WINDOW_FOCUS_IN:
 		case NOTIFICATION_WM_WINDOW_FOCUS_OUT: {
-			if (embed_on_play || embedded_host.is_valid()) {
+			if (embed_on_play) {
 				debugger->report_window_focused(p_what == NOTIFICATION_WM_WINDOW_FOCUS_IN);
 			}
 		} break;
@@ -1436,8 +1370,7 @@ void GameView::_remote_window_title_changed(const String &p_title) {
 }
 
 void GameView::_update_arguments_for_instance(int p_idx, List<String> &r_arguments) {
-	const bool custom_host = embedded_host.is_valid();
-	if (p_idx != 0 || (!custom_host && (!embed_on_play || _get_embed_available() != EMBED_AVAILABLE))) {
+	if (p_idx != 0 || !embed_on_play || _get_embed_available() != EMBED_AVAILABLE) {
 		return;
 	}
 
@@ -1487,7 +1420,7 @@ void GameView::_update_arguments_for_instance(int p_idx, List<String> &r_argumen
 
 	// Add the editor window's native ID so the started game can directly set it as its parent.
 	List<String>::Element *N = r_arguments.insert_before(user_args_element, "--wid");
-	N = r_arguments.insert_after(N, itos(DisplayServer::get_singleton()->window_get_native_handle(DisplayServerEnums::WINDOW_HANDLE, embedded_process->get_window()->get_window_id())));
+	N = r_arguments.insert_after(N, itos(DisplayServer::get_singleton()->window_get_native_handle(DisplayServerEnums::WINDOW_HANDLE, get_window()->get_window_id())));
 
 #if MACOS_ENABLED
 	N = r_arguments.insert_after(N, "--embedded");
@@ -1512,7 +1445,7 @@ void GameView::_update_arguments_for_instance(int p_idx, List<String> &r_argumen
 	Rect2i rect = embedded_process->get_screen_embedded_window_rect();
 
 	// Usually, the global rect of the embedded process control is invalid because it was hidden. We will calculate it manually.
-	if (!custom_host && !window_wrapper->get_window_enabled()) {
+	if (!window_wrapper->get_window_enabled()) {
 		Size2 old_min_size = embedded_process->get_custom_minimum_size();
 		embedded_process->set_custom_minimum_size(Size2i());
 
@@ -1531,7 +1464,7 @@ void GameView::_update_arguments_for_instance(int p_idx, List<String> &r_argumen
 	// When using the floating window, we need to force the position and size from the
 	// editor/project settings, because the get_screen_embedded_window_rect of the
 	// embedded_process will be updated only on the next frame.
-	if (!custom_host && window_wrapper->get_window_enabled()) {
+	if (window_wrapper->get_window_enabled()) {
 		EditorRun::WindowPlacement placement = EditorRun::get_window_placement();
 		if (placement.position != Point2i(INT_MAX, INT_MAX)) {
 			rect.position = placement.position;
@@ -1975,8 +1908,12 @@ GameView::GameView(Ref<GameViewDebugger> p_debugger, EmbeddedProcessBase *p_embe
 	panel->set_theme_type_variation("GamePanel");
 	panel->set_v_size_flags(SIZE_EXPAND_FILL);
 
-	game_dock_process = embedded_process;
-	_configure_embedded_process(panel, game_dock_process);
+	panel->add_child(embedded_process);
+	embedded_process->set_anchors_and_offsets_preset(PRESET_FULL_RECT);
+	embedded_process->connect("embedding_failed", callable_mp(this, &GameView::_embedding_failed));
+	embedded_process->connect("embedding_completed", callable_mp(this, &GameView::_embedding_completed));
+	embedded_process->connect("embedded_process_focused", callable_mp(this, &GameView::_embedded_process_focused));
+	embedded_process->set_custom_minimum_size(Size2i(100, 100));
 
 	MarginContainer *state_container = memnew(MarginContainer);
 	state_container->add_theme_constant_override("margin_left", 8 * EDSCALE);

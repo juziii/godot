@@ -252,7 +252,7 @@ void EditorRunBar::_play_current_pressed(int p_menu_item) {
 	}
 }
 
-void EditorRunBar::_run_scene(const String &p_scene_path, const Vector<String> &p_run_args, bool p_prebuilt) {
+void EditorRunBar::_run_scene(const String &p_scene_path, const Vector<String> &p_run_args) {
 	ERR_FAIL_COND_MSG(current_mode == RUN_CUSTOM && p_scene_path.is_empty(), "Attempting to run a custom scene with an empty path.");
 
 	if (editor_run.get_status() == EditorRun::STATUS_PLAY) {
@@ -278,7 +278,7 @@ void EditorRunBar::_run_scene(const String &p_scene_path, const Vector<String> &
 	}
 
 	String write_movie_file;
-	if (!p_prebuilt && is_movie_maker_enabled()) {
+	if (is_movie_maker_enabled()) {
 		if (current_mode == RUN_CURRENT) {
 			Node *scene_root = nullptr;
 			if (p_scene_path.is_empty()) {
@@ -347,11 +347,9 @@ void EditorRunBar::_run_scene(const String &p_scene_path, const Vector<String> &
 		} break;
 	}
 
-	if (!p_prebuilt) {
-		EditorNode::get_singleton()->try_autosave();
-		if (!EditorNode::get_singleton()->call_build()) {
-			return;
-		}
+	EditorNode::get_singleton()->try_autosave();
+	if (!EditorNode::get_singleton()->call_build()) {
+		return;
 	}
 
 	Vector<String> args = p_run_args;
@@ -366,9 +364,7 @@ void EditorRunBar::_run_scene(const String &p_scene_path, const Vector<String> &
 	Error error = editor_run.run(run_filename, write_movie_file, args);
 	if (error != OK) {
 		EditorDebuggerNode::get_singleton()->stop();
-		if (!p_prebuilt) {
-			EditorNode::get_singleton()->show_warning(TTR("Could not start subprocess(es)!"));
-		}
+		EditorNode::get_singleton()->show_warning(TTR("Could not start subprocess(es)!"));
 		return;
 	}
 
@@ -463,24 +459,6 @@ void EditorRunBar::play_custom_scene(const String &p_custom, const Vector<String
 
 	current_mode = RunMode::RUN_CUSTOM;
 	_run_scene(p_custom, p_play_args);
-}
-
-Error EditorRunBar::play_custom_scene_prebuilt(const String &p_scene_path) {
-	if (is_playing()) {
-		return ERR_ALREADY_IN_USE;
-	}
-	if (Engine::get_singleton()->is_recovery_mode_hint()) {
-		return ERR_UNAVAILABLE;
-	}
-
-	current_mode = RUN_CUSTOM;
-	_run_scene(p_scene_path, Vector<String>(), true);
-	if (!is_playing()) {
-		current_mode = STOPPED;
-		run_custom_filename.clear();
-		return ERR_CANT_OPEN;
-	}
-	return OK;
 }
 
 void EditorRunBar::stop_playing() {

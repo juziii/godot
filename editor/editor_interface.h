@@ -205,7 +205,6 @@ public:
 	void play_main_scene();
 	void play_current_scene();
 	void play_custom_scene(const String &scene_path);
-	Error play_custom_scene_embedded(const String &p_scene_path, Control *p_host);
 	void stop_playing_scene();
 	bool is_playing_scene() const;
 	String get_playing_scene() const;

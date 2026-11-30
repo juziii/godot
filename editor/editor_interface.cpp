@@ -34,7 +34,6 @@
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/io/resource_loader.h"
-#include "core/io/resource_uid.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "editor/docks/editor_dock_manager.h"
@@ -51,7 +50,6 @@
 #include "editor/inspector/editor_resource_preview.h"
 #include "editor/inspector/property_selector.h"
 #include "editor/run/editor_run_bar.h"
-#include "editor/run/game_view_plugin.h"
 #include "editor/scene/2d/scene_paint_2d_editor_plugin.h"
 #include "editor/scene/3d/node_3d_editor_plugin.h"
 #include "editor/scene/3d/node_3d_editor_viewport.h"
@@ -826,17 +824,6 @@ void EditorInterface::play_custom_scene(const String &scene_path) {
 	EditorRunBar::get_singleton()->play_custom_scene(scene_path);
 }
 
-Error EditorInterface::play_custom_scene_embedded(const String &p_scene_path, Control *p_host) {
-	if (!p_host || !get_base_control()->is_ancestor_of(p_host) || !p_host->is_visible_in_tree()) {
-		return ERR_INVALID_PARAMETER;
-	}
-	const String scene_path = ResourceUID::ensure_path(p_scene_path);
-	if (scene_path.is_empty() || !ResourceLoader::exists(scene_path, "PackedScene")) {
-		return ERR_FILE_NOT_FOUND;
-	}
-	return GameView::play_custom_scene_embedded(scene_path, p_host);
-}
-
 void EditorInterface::stop_playing_scene() {
 	EditorRunBar::get_singleton()->stop_playing();
 }
@@ -984,7 +971,6 @@ void EditorInterface::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("play_main_scene"), &EditorInterface::play_main_scene);
 	ClassDB::bind_method(D_METHOD("play_current_scene"), &EditorInterface::play_current_scene);
 	ClassDB::bind_method(D_METHOD("play_custom_scene", "scene_filepath"), &EditorInterface::play_custom_scene);
-	ClassDB::bind_method(D_METHOD("play_custom_scene_embedded", "scene_filepath", "host"), &EditorInterface::play_custom_scene_embedded);
 	ClassDB::bind_method(D_METHOD("stop_playing_scene"), &EditorInterface::stop_playing_scene);
 	ClassDB::bind_method(D_METHOD("is_playing_scene"), &EditorInterface::is_playing_scene);
 	ClassDB::bind_method(D_METHOD("get_playing_scene"), &EditorInterface::get_playing_scene);
