@@ -345,6 +345,15 @@
 				Plays the scene specified by its filepath.
 			</description>
 		</method>
+		<method name="play_custom_scene_embedded">
+			<return type="int" enum="Error" />
+			<param index="0" name="scene_filepath" type="String" />
+			<param index="1" name="host" type="Control" />
+			<description>
+				Starts a project scene in a separate process and embeds its window in [param host]. The host must be visible in the editor's scene tree when starting. Hiding it hides the game window, and removing it stops the game.
+				This method uses the current built project without saving editor scenes or building scripts. The editor's run slot must be available, and the editor and project need to support native window embedding. Returns [constant OK] when the process launches.
+			</description>
+		</method>
 		<method name="play_main_scene">
 			<return type="void" />
 			<description>

@@ -236,6 +236,8 @@ class GameView : public VBoxContainer {
 	Button *game_embed_mode_button[EmbedMode::EMBED_TYPE_MAX];
 	Panel *panel = nullptr;
 	EmbeddedProcessBase *embedded_process = nullptr;
+	EmbeddedProcessBase *game_dock_process = nullptr;
+	ObjectID embedded_host;
 	Label *state_label = nullptr;
 
 	const int DEFAULT_TIME_SCALE_INDEX = 5;
@@ -279,6 +281,10 @@ class GameView : public VBoxContainer {
 	void _stop_pressed();
 	void _embedding_completed();
 	void _embedding_failed();
+	void _stop_failed_embedding(ObjectID p_process);
+	void _embedded_host_exiting();
+	void _release_embedded_host();
+	void _configure_embedded_process(Control *p_parent, EmbeddedProcessBase *p_process);
 	void _embedded_process_focused();
 	void _editor_or_project_settings_changed();
 	void _inspector_object_changed();
@@ -319,6 +325,7 @@ protected:
 
 public:
 	static EditorDock *get_dock() { return dock_singleton; }
+	static Error play_custom_scene_embedded(const String &p_scene_path, Control *p_host);
 
 	void set_window_layout(Ref<ConfigFile> p_layout);
 	void get_window_layout(Ref<ConfigFile> p_layout);
