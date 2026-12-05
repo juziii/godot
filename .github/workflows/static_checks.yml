@@ -32,19 +32,24 @@ jobs:
 
       - name: Get changed files
         id: changed-files
-        uses: tj-actions/changed-files@v47
+        uses: ./.github/actions/changed-files
         with:
           safe_output: false # Output passed to environment variable to avoid command injection.
           separator: '" "' # To account for paths with spaces, ensure our items are split by quotes internally.
           skip_initial_fetch: true
           files_yaml_from_source_file: .github/changed_files.yml
 
+      - name: Set up Python for prek
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
       - name: Style checks via prek
-        uses: j178/prek-action@v3.0.0
         env:
           FROM_REF: >-
             ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha
             || github.event.before != '0000000000000000000000000000000000000000' && github.event.before
             || 'HEAD~1' }}
-        with:
-          extra-args: --from-ref ${{ env.FROM_REF }}
+        run: |
+          pip install prek==0.4.1
+          prek run --show-diff-on-failure --color=always --from-ref ${{ env.FROM_REF }} --to-ref HEAD

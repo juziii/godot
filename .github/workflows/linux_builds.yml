@@ -182,7 +182,7 @@ jobs:
 
       - name: Install mold linker
         if: matrix.install-mold
-        uses: rui314/setup-mold@v1
+        uses: ./.github/actions/setup-mold
         with:
           make-default: false
 
