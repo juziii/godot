@@ -170,6 +170,10 @@ uint sc_volumetric_fog_sampling() {
 	return (sc_packed_1() >> 13) & 3U;
 }
 
+uint sc_megalights_samples() {
+	return (sc_packed_1() >> 15) & 7U;
+}
+
 float sc_luminance_multiplier() {
 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
 	return 1.0;

@@ -1141,6 +1141,10 @@ uint cluster_get_range_clip_mask(uint i, uint z_min, uint z_max) {
 	return bitfieldInsert(uint(0), uint(0xFFFFFFFF), local_min, mask_width);
 }
 
+#if !defined(MODE_UNSHADED) && !defined(USE_VERTEX_LIGHTING) && !defined(LIGHT_CODE_USED) && !defined(USE_SHADOW_TO_OPACITY)
+#include "cz_megalights_inc.glsl"
+#endif
+
 #endif //!MODE_RENDER DEPTH
 
 #if defined(MODE_RENDER_NORMAL_ROUGHNESS) || defined(MODE_RENDER_MATERIAL)
@@ -2805,6 +2809,124 @@ void fragment_shader(in SceneData scene_data) {
 	}
 
 #ifndef USE_VERTEX_LIGHTING
+#if !defined(LIGHT_CODE_USED) && !defined(USE_SHADOW_TO_OPACITY)
+
+	CzMlRange ml_ranges[3];
+	uint ml_count = 0u;
+	uint ml_samples = sc_megalights_samples();
+	if (ml_samples != 0u) {
+		for (uint type = 0u; type < 3u; type++) {
+			ml_ranges[type] = cz_ml_range(cluster_offset + type * implementation_data.cluster_type_size, cluster_z, type < 2u || sc_cluster_has_area_light());
+			ml_count += ml_ranges[type].count;
+		}
+	}
+	if (ml_samples != 0u && ml_count > ml_samples) {
+		uint ml_state = cz_ml_hash(uint(gl_FragCoord.x)) ^ cz_ml_hash(uint(gl_FragCoord.y) + 0x59d2f15du) ^ cz_ml_hash(scene_data.frame_number);
+		uint ml_layers = instances.data[instance_index].layer_mask;
+		bool ml_baked = bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP);
+		vec3 ml_diffuse = vec3(0.0);
+		vec3 ml_specular = vec3(0.0);
+		for (uint slot = 0u; slot < ml_samples; slot++) {
+			uint chosen_type = 0u;
+			uint light_index = 0u;
+			float chosen_weight = 0.0;
+			float sum = 0.0;
+			for (uint proposal = 0u; proposal < CZ_ML_PROPOSALS; proposal++) {
+				uint rank = min(uint(cz_ml_random(ml_state) * float(ml_count)), ml_count - 1u);
+				uint type = 0u;
+				while (type < 2u && rank >= ml_ranges[type].count) {
+					rank -= ml_ranges[type].count;
+					type++;
+				}
+				uint index = cz_ml_select_rank(ml_ranges[type], rank);
+				float weight = cz_ml_weight(type, index, ml_layers, ml_baked, vertex, vec3(normal));
+				sum += weight;
+				if (weight > 0.0 && cz_ml_random(ml_state) * sum < weight) {
+					chosen_type = type;
+					light_index = index;
+					chosen_weight = weight;
+				}
+			}
+			if (chosen_weight == 0.0) {
+				continue;
+			}
+			// Correct for both the uniform proposal PDF and conditional selection.
+			float scale = (float(ml_count) * sum) / (float(ml_samples * CZ_ML_PROPOSALS) * chosen_weight);
+			hvec3 sample_diffuse = hvec3(0.0);
+			hvec3 sample_specular = hvec3(0.0);
+			half sample_alpha = alpha;
+			if (chosen_type == 0u) {
+				light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, sample_alpha, screen_uv, energy_compensation,
+#ifdef LIGHT_BACKLIGHT_USED
+						backlight,
+#endif
+#ifdef LIGHT_TRANSMITTANCE_USED
+						transmittance_color,
+						transmittance_depth,
+						transmittance_boost,
+#endif
+#ifdef LIGHT_RIM_USED
+						rim,
+						rim_tint,
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+						clearcoat, clearcoat_roughness, geo_normal,
+#endif // LIGHT_CLEARCOAT_USED
+#ifdef LIGHT_ANISOTROPY_USED
+						binormal, tangent, anisotropy,
+#endif
+						sample_diffuse, sample_specular);
+			} else if (chosen_type == 1u) {
+				light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, sample_alpha, screen_uv, energy_compensation,
+#ifdef LIGHT_BACKLIGHT_USED
+						backlight,
+#endif
+#ifdef LIGHT_TRANSMITTANCE_USED
+						transmittance_color,
+						transmittance_depth,
+						transmittance_boost,
+#endif
+#ifdef LIGHT_RIM_USED
+						rim,
+						rim_tint,
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+						clearcoat, clearcoat_roughness, geo_normal,
+#endif // LIGHT_CLEARCOAT_USED
+#ifdef LIGHT_ANISOTROPY_USED
+						binormal, tangent, anisotropy,
+#endif
+						sample_diffuse, sample_specular);
+			} else {
+				light_process_area(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, sample_alpha, screen_uv, energy_compensation,
+#ifdef LIGHT_BACKLIGHT_USED
+						backlight,
+#endif
+#ifdef LIGHT_TRANSMITTANCE_USED
+						transmittance_color,
+						transmittance_depth,
+						transmittance_boost,
+#endif
+#ifdef LIGHT_RIM_USED
+						rim,
+						rim_tint,
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+						clearcoat, clearcoat_roughness, geo_normal,
+#endif
+#ifdef LIGHT_ANISOTROPY_USED
+						binormal, tangent, anisotropy,
+#endif
+						sample_diffuse, sample_specular);
+			}
+			ml_diffuse += vec3(sample_diffuse) * scale;
+			ml_specular += vec3(sample_specular) * scale;
+		}
+		diffuse_light += hvec3(ml_diffuse);
+		direct_specular_light += hvec3(ml_specular);
+	} else
+#endif
+	{ // Original exact local-light traversal.
 	{ //omni lights
 
 		uint cluster_omni_offset = cluster_offset;
@@ -2986,6 +3108,7 @@ void fragment_shader(in SceneData scene_data) {
 						diffuse_light, direct_specular_light);
 			}
 		}
+	}
 	}
 #endif // !USE_VERTEX_LIGHTING
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)

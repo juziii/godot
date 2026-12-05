@@ -3209,6 +3209,9 @@
 		<member name="rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality.mobile" type="int" setter="" getter="" default="0">
 			Lower-end override for [member rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality] on mobile devices, due to performance concerns or driver support.
 		</member>
+		<member name="rendering/lights_and_shadows/megalights/samples" type="int" setter="" getter="" default="0">
+			Experimental Forward+ local light shading budget for opaque camera views. A value of [code]0[/code] keeps normal shading. Values [code]1[/code] through [code]4[/code] use importance resampling when a cluster has more lights than the budget. Uses the existing shadow atlas and works best with temporal anti-aliasing. Restart to change this setting.
+		</member>
 		<member name="rendering/lights_and_shadows/multi_bounce_occlusion/enabled" type="bool" setter="" getter="" default="false">
 			If [code]true[/code], approximates local multi-bounce global illumination in ambient occlusion by integrating albedo information.
 			[b]Note:[/b] Multi-bounce occlusion is only supported in the Forward+ rendering method.

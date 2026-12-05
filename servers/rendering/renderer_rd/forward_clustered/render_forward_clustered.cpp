@@ -500,6 +500,10 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		pipeline_specialization.multimesh_has_custom_data = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA);
 		pipeline_specialization.material_feedback = p_params->use_material_feedback && surf->material->material_feedback_rid.is_valid();
 
+		if constexpr (p_pass_mode != PASS_MODE_COLOR || (p_color_pass_flags & COLOR_PASS_FLAG_TRANSPARENT) != 0) {
+			pipeline_specialization.megalights_samples = 0;
+		}
+
 		if constexpr (p_pass_mode == PASS_MODE_COLOR) {
 			pipeline_specialization.use_light_soft_shadows = element_info.uses_softshadow;
 			pipeline_specialization.use_light_projector = element_info.uses_projector;
@@ -2488,6 +2492,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
 
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
+	if (is_reflection_probe || is_multiview) {
+		base_specialization.megalights_samples = 0;
+	}
 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
 	base_specialization.material_debug_mode = p_render_data->environment.is_valid() ? SceneShaderForwardClustered::material_debug_mode_from_environment(environment_get_pathtracing_debug_mode(p_render_data->environment)) : 0u;
 
@@ -5480,6 +5487,7 @@ void RenderForwardClustered::_update_shader_quality_settings() {
 	specialization.use_lightmap_bicubic_filter = lightmap_filter_bicubic_get();
 	specialization.fog_use_legacy_blending = fog_use_legacy_blending_get();
 	specialization.volumetric_fog_sampling = volumetric_fog_sampling_get();
+	specialization.megalights_samples = CLAMP(int(GLOBAL_GET("rendering/lights_and_shadows/megalights/samples")), 0, 4);
 	scene_shader.set_default_specialization(specialization);
 
 	base_uniforms_changed(); //also need this

@@ -1,0 +1,14 @@
+config_version=5
+
+[application]
+config/name="CZ stochastic local lighting smoke"
+
+[display]
+window/size/viewport_width=256
+window/size/viewport_height=160
+window/vsync/vsync_mode=0
+
+[rendering]
+renderer/rendering_method="forward_plus"
+lights_and_shadows/megalights/samples=0
+lights_and_shadows/positional_shadow/soft_shadow_filter_quality=0
