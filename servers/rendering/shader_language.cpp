@@ -3295,6 +3295,8 @@ const ShaderLanguage::BuiltinFuncDef ShaderLanguage::builtin_func_defs[] = {
 	{ "textureLod", TYPE_VEC4, { TYPE_SAMPLERCUBE, TYPE_VEC3, TYPE_FLOAT, TYPE_VOID }, { "sampler", "coords", "lod" }, TAG_GLOBAL, false },
 	{ "textureLod", TYPE_VEC4, { TYPE_SAMPLERCUBEARRAY, TYPE_VEC4, TYPE_FLOAT, TYPE_VOID }, { "sampler", "coords", "lod" }, TAG_GLOBAL, false },
 
+	{ "material_storage_read", TYPE_VEC4, { TYPE_UINT, TYPE_VOID }, { "index" }, TAG_GLOBAL, true },
+
 	// texelFetch
 
 	{ "texelFetch", TYPE_VEC4, { TYPE_SAMPLER2D, TYPE_IVEC2, TYPE_INT, TYPE_VOID }, { "sampler", "coords", "lod" }, TAG_GLOBAL, false },
@@ -3781,6 +3783,10 @@ bool ShaderLanguage::_validate_function_call(BlockNode *p_block, const FunctionI
 
 				if (!fail && argcount < 4 && builtin_func_defs[idx].args[argcount] != TYPE_VOID) {
 					fail = true; // Make sure the number of arguments matches.
+				}
+				if (!fail && name == "material_storage_read" && (shader_type_identifier != "spatial" || OS::get_singleton()->get_current_rendering_method() != "forward_plus")) {
+					_set_error(RTR("material_storage_read is only available in Forward+ spatial shaders."));
+					return false;
 				}
 
 				if (!fail) {

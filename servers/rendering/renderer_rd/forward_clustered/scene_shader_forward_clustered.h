@@ -330,6 +330,7 @@ public:
 		RSE::RTBlasUpdate rt_blas_update = RSE::RT_BLAS_UPDATE_AUTO;
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_z_clip_scale = false;
+		bool uses_material_storage = false;
 		RSE::CullMode cull_mode = RSE::CULL_MODE_DISABLED;
 
 		bool stencil_enabled = false;
@@ -513,6 +514,7 @@ public:
 	RID default_vec4_xform_buffer;
 	RID default_vec4_xform_uniform_set;
 	RID default_material_feedback_buffer;
+	RID default_material_storage_buffer;
 
 	RID shadow_sampler;
 

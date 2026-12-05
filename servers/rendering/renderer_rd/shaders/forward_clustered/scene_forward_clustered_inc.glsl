@@ -13,6 +13,20 @@
 #include "../oct_inc.glsl"
 #include "../scene_data_inc.glsl"
 
+#ifdef MATERIAL_STORAGE_BINDING
+layout(set = MATERIAL_UNIFORM_SET, binding = MATERIAL_STORAGE_BINDING, std430) readonly buffer MaterialStorageBuffer {
+	vec4 values[];
+} material_storage;
+
+vec4 material_storage_read_with_count(uint index, uint lane_count) {
+	if (index < lane_count) {
+		return material_storage.values[index];
+	}
+	return vec4(0.0);
+}
+#define material_storage_read(index) material_storage_read_with_count(index, material.material_storage_lane_count)
+#endif
+
 #ifdef MODE_RENDER_NORMAL_ROUGHNESS
 #define SCENE_IN_NORMAL_ROUGHNESS_PASS true
 #else

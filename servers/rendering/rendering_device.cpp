@@ -1903,6 +1903,11 @@ void RenderingDevice::buffer_flush(RID p_buffer) {
 	driver->buffer_flush(buffer->driver_id);
 }
 
+uint32_t RenderingDevice::storage_buffer_get_size(RID p_buffer) {
+	const Buffer *buffer = storage_buffer_owner.get_or_null(p_buffer);
+	return buffer != nullptr ? buffer->size : 0;
+}
+
 RID RenderingDevice::storage_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p_data, BitField<StorageBufferUsage> p_usage, BitField<BufferCreationBits> p_creation_bits) {
 	ERR_FAIL_COND_V(p_data.size() && (uint32_t)p_data.size() != p_size_bytes, RID());
 

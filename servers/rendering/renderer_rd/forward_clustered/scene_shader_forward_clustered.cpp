@@ -93,6 +93,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	uses_z_clip_scale = false;
 	billboard = RenderingBillboard::Settings();
 	rt_capture = RTVertexCapture::ShaderTraits();
+	uses_material_storage = false;
 
 	int depth_drawi = DEPTH_DRAW_OPAQUE;
 	int diffuse_modei = DIFFUSE_LAMBERT;
@@ -176,6 +177,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 
 	actions.usage_flag_pointers["DISCARD"] = &uses_discard;
 	actions.usage_flag_pointers["SCENE_DEPTH"] = &uses_scene_depth;
+	actions.usage_flag_pointers["material_storage_read"] = &uses_material_storage;
 	actions.usage_flag_pointers["TIME"] = &uses_time;
 	actions.usage_flag_pointers["ROUGHNESS"] = &uses_roughness;
 	actions.usage_flag_pointers["NORMAL"] = &uses_normal;
@@ -293,6 +295,17 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	print_line("\n**vertex_globals:\n" + gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX]);
 	print_line("\n**fragment_globals:\n" + gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT]);
 #endif
+	if (uses_material_storage) {
+		// Material binding 0 is the uniform buffer. The samplers follow it, including array slots.
+		int binding = 1;
+		for (const ShaderCompiler::GeneratedCode::Texture &texture : gen_code.texture_uniforms) {
+			binding += MAX(texture.array_size, 1);
+		}
+		gen_code.defines.push_back("#define MATERIAL_STORAGE_BINDING " + itos(binding) + "\n");
+		// The engine supplies the lane count so bounds checking needs no SPIR-V `OpArrayLength`.
+		gen_code.uniforms += "\tlayout(offset = " + itos(gen_code.uniform_total_size) + ") uint material_storage_lane_count;\n";
+		gen_code.uniform_total_size += 16;
+	}
 	pipeline_hash_map.clear_pipelines();
 
 	SceneShaderForwardClustered::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
@@ -859,7 +872,19 @@ bool SceneShaderForwardClustered::MaterialData::update_parameters(const HashMap<
 		RID shader_rid = SceneShaderForwardClustered::singleton->shader.version_get_shader(shader_data->version, 0);
 
 		MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
-		return update_parameters_uniform_set(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, uniform_set, shader_rid, RenderForwardClustered::MATERIAL_UNIFORM_SET, true, true);
+		RID storage_buffer;
+		uint32_t storage_lane_count = 0;
+		if (shader_data->uses_material_storage) {
+			const Variant *parameter = p_parameters.getptr(SNAME("material_storage_buffer"));
+			if (parameter != nullptr && parameter->get_type() == Variant::RID) {
+				storage_buffer = *parameter;
+			}
+			storage_lane_count = RD::get_singleton()->storage_buffer_get_size(storage_buffer) / (4 * sizeof(float));
+			if (storage_lane_count == 0) {
+				storage_buffer = SceneShaderForwardClustered::singleton->default_material_storage_buffer;
+			}
+		}
+		return update_parameters_uniform_set(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, uniform_set, shader_rid, RenderForwardClustered::MATERIAL_UNIFORM_SET, true, true, storage_buffer, storage_lane_count);
 	} else {
 		return false;
 	}
@@ -901,6 +926,7 @@ SceneShaderForwardClustered::~SceneShaderForwardClustered() {
 	RD::get_singleton()->free_rid(default_vec4_xform_buffer);
 	RD::get_singleton()->free_rid(shadow_sampler);
 	RD::get_singleton()->free_rid(default_material_feedback_buffer);
+	RD::get_singleton()->free_rid(default_material_storage_buffer);
 
 	material_storage->shader_free(overdraw_material_shader);
 	material_storage->shader_free(default_shader);
@@ -917,6 +943,8 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 	emulate_point_size = !RD::get_singleton()->has_feature(RD::SUPPORTS_POINT_SIZE);
 
 	depth_prepass_enabled = GLOBAL_GET("rendering/driver/depth_prepass/enable");
+	const uint8_t empty_storage[16] = {};
+	default_material_storage_buffer = RD::get_singleton()->storage_buffer_create(sizeof(empty_storage), Span<uint8_t>(empty_storage, sizeof(empty_storage)));
 
 	{
 		Vector<ShaderRD::VariantDefine> shader_versions;

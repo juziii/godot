@@ -1182,7 +1182,7 @@ void MaterialStorage::MaterialData::free_parameters_uniform_set(RID p_uniform_se
 	}
 }
 
-bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty, const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const Vector<ShaderCompiler::GeneratedCode::Texture> &p_texture_uniforms, const HashMap<StringName, HashMap<int, RID>> &p_default_texture_params, uint32_t p_ubo_size, RID &uniform_set, RID p_shader, uint32_t p_shader_uniform_set, bool p_use_linear_color, bool p_3d_material) {
+bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty, const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const Vector<ShaderCompiler::GeneratedCode::Texture> &p_texture_uniforms, const HashMap<StringName, HashMap<int, RID>> &p_default_texture_params, uint32_t p_ubo_size, RID &uniform_set, RID p_shader, uint32_t p_shader_uniform_set, bool p_use_linear_color, bool p_3d_material, RID p_storage_buffer, uint32_t p_storage_lane_count) {
 	if ((uint32_t)ubo_data[p_use_linear_color].size() != p_ubo_size) {
 		p_uniform_dirty = true;
 		if (uniform_buffer[p_use_linear_color].is_valid()) {
@@ -1205,8 +1205,15 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 	}
 
 	//check whether buffer changed
-	if (p_uniform_dirty && ubo_data[p_use_linear_color].size()) {
-		update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, ubo_data[p_use_linear_color].ptrw(), ubo_data[p_use_linear_color].size(), p_use_linear_color);
+	if ((p_uniform_dirty || (p_storage_buffer.is_valid() && p_textures_dirty)) && ubo_data[p_use_linear_color].size()) {
+		uint8_t *data = ubo_data[p_use_linear_color].ptrw();
+		if (p_uniform_dirty) {
+			update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, data, p_ubo_size, p_use_linear_color);
+		}
+		if (p_storage_buffer.is_valid()) {
+			// The storage descriptor's lane count occupies the last std140 slot.
+			memcpy(data + p_ubo_size - 16, &p_storage_lane_count, sizeof(p_storage_lane_count));
+		}
 		RD::get_singleton()->buffer_update(uniform_buffer[p_use_linear_color], 0, ubo_data[p_use_linear_color].size(), ubo_data[p_use_linear_color].ptrw());
 	}
 
@@ -1232,7 +1239,7 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 		update_textures(p_parameters, p_default_texture_params, p_texture_uniforms, texture_cache.ptrw(), p_use_linear_color, p_3d_material);
 	}
 
-	if (p_ubo_size == 0 && (p_texture_uniforms.is_empty())) {
+	if (p_ubo_size == 0 && p_texture_uniforms.is_empty() && !p_storage_buffer.is_valid()) {
 		// This material does not require an uniform set, so don't create it.
 		return false;
 	}
@@ -1269,6 +1276,13 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 			}
 			uniforms.push_back(u);
 		}
+	}
+	if (p_storage_buffer.is_valid()) {
+		RD::Uniform u;
+		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		u.binding = 1 + tex_uniform_count;
+		u.append_id(p_storage_buffer);
+		uniforms.push_back(u);
 	}
 
 	uniform_set = RD::get_singleton()->uniform_set_create(uniforms, p_shader, p_shader_uniform_set);
@@ -2518,7 +2532,7 @@ void MaterialStorage::_material_uniform_set_erased(void *p_material) {
 	if (material) {
 		if (material->data) {
 			// Uniform set may be gone because a dependency was erased. This happens
-			// if a texture is deleted, so re-create it.
+			// if a bound resource is deleted, so re-create it.
 			material_storage->_material_queue_update(material, false, true);
 		}
 		material_storage->_material_rt_invalidate(material);
@@ -2712,7 +2726,7 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 
 	if (material->shader && material->shader->data) { //shader is valid
 		bool is_texture = material->shader->data->is_parameter_texture(p_param);
-		_material_queue_update(material, !is_texture, is_texture);
+		_material_queue_update(material, !is_texture, is_texture || p_param == SNAME("material_storage_buffer"));
 	} else {
 		_material_queue_update(material, true, true);
 	}
