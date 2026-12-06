@@ -1628,9 +1628,9 @@ void LightStorage::reflection_atlas_set_size(RID p_ref_atlas, int p_reflection_s
 		return; //no changes
 	}
 
-	if (ra->cluster_builder) {
-		// only if we're using our cluster
-		ra->cluster_builder->setup(Size2i(ra->size, ra->size), max_cluster_elements, RID(), RID(), RID());
+	if (ra->cluster_builder && ra->size != p_reflection_size && p_reflection_size > 0) {
+		// Keep the capture cluster grid at the size of the new face target.
+		ra->cluster_builder->setup(Size2i(p_reflection_size, p_reflection_size), max_cluster_elements, RID(), RID(), RID());
 	}
 
 	ra->size = p_reflection_size;
@@ -1681,11 +1681,8 @@ bool LightStorage::reflection_probe_has_atlas_index(RID p_instance) {
 	ReflectionProbeInstance *rpi = reflection_probe_instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL_V(rpi, false);
 
-	if (rpi->atlas.is_null()) {
-		return false;
-	}
-
-	return rpi->atlas_index >= 0;
+	const ReflectionAtlas *atlas = reflection_atlas_owner.get_or_null(rpi->atlas);
+	return atlas && atlas->OwnsSlot(rpi->atlas_index, p_instance);
 }
 
 void LightStorage::reflection_probe_release_atlas_index(RID p_instance) {
@@ -1696,19 +1693,15 @@ void LightStorage::reflection_probe_release_atlas_index(RID p_instance) {
 		return; //nothing to release
 	}
 	ReflectionAtlas *atlas = reflection_atlas_owner.get_or_null(rpi->atlas);
-	ERR_FAIL_NULL(atlas);
-	ERR_FAIL_INDEX(rpi->atlas_index, atlas->reflections.size());
-	atlas->reflections.write[rpi->atlas_index].owner = RID();
-
-	// TODO investigate if this is enough? shouldn't we be freeing our textures and framebuffers?
-
-	if (rpi->rendering) {
-		// We were cancelled mid rendering, trigger refresh.
-		rpi->rendering = false;
-		rpi->dirty = true;
-		rpi->processing_layer = 1;
+	if (atlas && atlas->OwnsSlot(rpi->atlas_index, p_instance)) {
+		ReflectionAtlas::Reflection &stSlot = atlas->reflections.write[rpi->atlas_index];
+		stSlot.owner = RID();
+		stSlot.bPublished = false;
 	}
 
+	rpi->rendering = false;
+	rpi->dirty = true;
+	rpi->processing_layer = 1;
 	rpi->atlas_index = -1;
 	rpi->atlas = RID();
 }
@@ -1736,7 +1729,8 @@ bool LightStorage::reflection_probe_instance_has_reflection(RID p_instance) {
 	ReflectionProbeInstance *rpi = reflection_probe_instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL_V(rpi, false);
 
-	return rpi->atlas.is_valid();
+	const ReflectionAtlas *atlas = reflection_atlas_owner.get_or_null(rpi->atlas);
+	return atlas && atlas->reflection.is_valid() && atlas->OwnsSlot(rpi->atlas_index, p_instance) && atlas->reflections[rpi->atlas_index].bPublished;
 }
 
 bool LightStorage::reflection_probe_instance_begin_render(RID p_instance, RID p_reflection_atlas) {
@@ -1749,6 +1743,12 @@ bool LightStorage::reflection_probe_instance_begin_render(RID p_instance, RID p_
 
 	ReflectionProbeInstance *rpi = reflection_probe_instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL_V(rpi, false);
+
+	if (rpi->atlas.is_valid() && (rpi->atlas != p_reflection_atlas || !atlas->OwnsSlot(rpi->atlas_index, p_instance))) {
+		reflection_probe_release_atlas_index(p_instance);
+	}
+	RendererRD::CopyEffects *copy_effects = RendererRD::CopyEffects::get_singleton();
+	ERR_FAIL_NULL_V_MSG(copy_effects, false, "Effects haven't been initialized");
 
 	if (atlas->render_buffers.is_null()) {
 		atlas->render_buffers.instantiate();
@@ -1774,9 +1774,6 @@ bool LightStorage::reflection_probe_instance_begin_render(RID p_instance, RID p_
 	}
 
 	if (atlas->reflection.is_null()) {
-		RendererRD::CopyEffects *copy_effects = RendererRD::CopyEffects::get_singleton();
-		ERR_FAIL_NULL_V_MSG(copy_effects, false, "Effects haven't been initialized");
-
 		int mipmaps = MIN(RendererSceneRenderRD::get_singleton()->get_sky()->roughness_layers, Image::get_image_required_mipmaps(atlas->size, atlas->size, Image::FORMAT_RGBAH) + 1);
 		mipmaps = update_always ? required_real_time_mipmaps : mipmaps;
 
@@ -1843,23 +1840,29 @@ bool LightStorage::reflection_probe_instance_begin_render(RID p_instance, RID p_
 		//find the one used last
 		if (rpi->atlas_index == -1) {
 			//everything is in use, find the one least used via LRU
-			uint64_t pass_min = 0;
+			uint64_t pass_min = RSG::rasterizer->get_frame_number();
 
 			for (int i = 0; i < atlas->reflections.size(); i++) {
 				ReflectionProbeInstance *rpi2 = reflection_probe_instance_owner.get_or_null(atlas->reflections[i].owner);
-				if (rpi2->last_pass < pass_min) {
+				if (rpi2 && !rpi2->rendering && rpi2->last_pass < pass_min) {
 					pass_min = rpi2->last_pass;
 					rpi->atlas_index = i;
 				}
 			}
+			if (rpi->atlas_index >= 0) {
+				reflection_probe_release_atlas_index(atlas->reflections[rpi->atlas_index].owner);
+			}
 		}
 	}
 
-	if (rpi->atlas_index != -1) { // should we fail if this is still -1 ?
-		atlas->reflections.write[rpi->atlas_index].owner = p_instance;
+	if (rpi->atlas_index < 0) {
+		RD::get_singleton()->draw_command_end_label();
+		return false;
 	}
 
+	atlas->reflections.write[rpi->atlas_index].owner = p_instance;
 	rpi->atlas = p_reflection_atlas;
+	rpi->last_pass = RSG::rasterizer->get_frame_number();
 	rpi->rendering = true;
 	rpi->dirty = false;
 	rpi->processing_layer = 1;
@@ -1879,6 +1882,11 @@ bool LightStorage::reflection_probe_instance_end_render(RID p_instance, RID p_re
 	ReflectionProbeInstance *rpi = reflection_probe_instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL_V(rpi, false);
 
+	if (!rpi->rendering || rpi->atlas != p_reflection_atlas || !atlas->OwnsSlot(rpi->atlas_index, p_instance)) {
+		return false;
+	}
+	// The six face renders used the atlas scratch cubemap. Only this copy overwrites the published layer.
+	atlas->reflections.write[rpi->atlas_index].bPublished = false;
 	RD::get_singleton()->draw_command_begin_label("Convert reflection probe to octahedral");
 	copy_effects->copy_cubemap_to_octmap(atlas->color_buffer, atlas->reflections.write[rpi->atlas_index].data.layers[0].mipmaps[0].framebuffer, atlas->uv_border_size);
 	RD::get_singleton()->draw_command_end_label();
@@ -1899,30 +1907,29 @@ bool LightStorage::reflection_probe_instance_postprocess_step(RID p_instance) {
 	ERR_FAIL_COND_V(!rpi->rendering, false);
 
 	ReflectionAtlas *atlas = reflection_atlas_owner.get_or_null(rpi->atlas);
-	if (!atlas || rpi->atlas_index == -1) {
+	if (!atlas || !atlas->OwnsSlot(rpi->atlas_index, p_instance)) {
 		// Does not belong to an atlas anymore, cancel (was removed from atlas or atlas changed while rendering).
-		rpi->rendering = false;
-		return false;
+		reflection_probe_release_atlas_index(p_instance);
+		return true;
 	}
 
+	ReflectionAtlas::Reflection &stSlot = atlas->reflections.write[rpi->atlas_index];
+	const int nMipCount = int(stSlot.data.layers[0].mipmaps.size());
 	if (LightStorage::get_singleton()->reflection_probe_get_update_mode(rpi->probe) == RSE::REFLECTION_PROBE_UPDATE_ALWAYS) {
 		// Using real time reflections, all roughness is done in one step
-		atlas->reflections.write[rpi->atlas_index].data.create_reflection_fast_filter(false);
-		rpi->rendering = false;
-		rpi->processing_layer = 1;
-		return true;
+		stSlot.data.create_reflection_fast_filter(false);
+	} else if (rpi->processing_layer < nMipCount) {
+		stSlot.data.create_reflection_importance_sample(false, rpi->processing_layer, RendererSceneRenderRD::get_singleton()->get_sky()->sky_ggx_samples_quality);
+		if (++rpi->processing_layer < nMipCount) {
+			return false;
+		}
 	}
 
-	atlas->reflections.write[rpi->atlas_index].data.create_reflection_importance_sample(false, rpi->processing_layer, RendererSceneRenderRD::get_singleton()->get_sky()->sky_ggx_samples_quality);
-
-	rpi->processing_layer++;
-	if (rpi->processing_layer == (int)atlas->reflections[rpi->atlas_index].data.layers[0].mipmaps.size()) {
-		rpi->rendering = false;
-		rpi->processing_layer = 1;
-		return true;
-	}
-
-	return false;
+	stSlot.bPublished = true;
+	rpi->last_pass = RSG::rasterizer->get_frame_number();
+	rpi->rendering = false;
+	rpi->processing_layer = 1;
+	return true;
 }
 
 uint32_t LightStorage::reflection_probe_instance_get_resolution(RID p_instance) {
@@ -2000,6 +2007,7 @@ void LightStorage::set_max_reflection_probes(const uint32_t p_max_reflection_pro
 
 void LightStorage::update_reflection_probe_buffer(RenderDataRD *p_render_data, const PagedArray<RID> &p_reflections, const Transform3D &p_camera_inverse_transform, RID p_environment) {
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
+	const ReflectionAtlas *pViewAtlas = reflection_atlas_owner.get_or_null(p_render_data->reflection_atlas);
 
 	reflection_count = 0;
 
@@ -2008,8 +2016,13 @@ void LightStorage::update_reflection_probe_buffer(RenderDataRD *p_render_data, c
 			break;
 		}
 
-		ReflectionProbeInstance *rpi = reflection_probe_instance_owner.get_or_null(p_reflections[i]);
-		if (!rpi) {
+		const RID ridInstance = p_reflections[i];
+		ReflectionProbeInstance *rpi = reflection_probe_instance_owner.get_or_null(ridInstance);
+		if (!rpi || (p_render_data->reflection_atlas.is_valid() && p_render_data->reflection_atlas != rpi->atlas)) {
+			continue;
+		}
+		const ReflectionAtlas *pOwnerAtlas = pViewAtlas ? pViewAtlas : reflection_atlas_owner.get_or_null(rpi->atlas);
+		if (!pOwnerAtlas || !pOwnerAtlas->OwnsSlot(rpi->atlas_index, ridInstance) || !pOwnerAtlas->reflections[rpi->atlas_index].bPublished) {
 			continue;
 		}
 		ReflectionProbe *probe = reflection_probe_owner.get_or_null(rpi->probe);

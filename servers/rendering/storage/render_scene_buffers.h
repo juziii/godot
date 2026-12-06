@@ -108,6 +108,8 @@ protected:
 	static void _bind_methods();
 
 public:
+	uint64_t nHistoryGeneration = 0;
+
 	RenderSceneBuffers() {}
 	virtual ~RenderSceneBuffers() {}
 

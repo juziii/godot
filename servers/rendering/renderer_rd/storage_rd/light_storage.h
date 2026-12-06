@@ -275,10 +275,15 @@ private:
 
 		struct Reflection {
 			RID owner;
+			bool bPublished = false;
 			RendererRD::SkyRD::ReflectionData data;
 		};
 
 		Vector<Reflection> reflections;
+
+		bool OwnsSlot(int nIndex, RID ridInstance) const {
+			return nIndex >= 0 && nIndex < reflections.size() && reflections[nIndex].owner == ridInstance;
+		}
 
 		Ref<RenderSceneBuffersRD> render_buffers; // Further render buffers used.
 

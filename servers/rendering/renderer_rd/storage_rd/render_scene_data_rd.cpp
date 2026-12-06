@@ -299,6 +299,10 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		RendererRD::MaterialStorage::store_camera(prev_projection.inverse(), prev_ubo.inv_projection_matrix);
 		RendererRD::MaterialStorage::store_transform_transposed_3x4(prev_cam_transform, prev_ubo.inv_view_matrix);
 		RendererRD::MaterialStorage::store_transform_transposed_3x4(prev_cam_transform.affine_inverse(), prev_ubo.view_matrix);
+		if (view_count == 1 && main_cam_transform == cam_transform) {
+			// View-dependent vertex deformation must see last frame's main camera, too.
+			RendererRD::MaterialStorage::store_transform(prev_cam_transform, prev_ubo.main_cam_inv_view_matrix);
+		}
 
 #ifdef REAL_T_IS_DOUBLE
 		RendererRD::MaterialStorage::split_double(-prev_cam_transform.origin.x, &prev_ubo.inv_view_matrix[3], &prev_ubo.inv_view_precision[0]);

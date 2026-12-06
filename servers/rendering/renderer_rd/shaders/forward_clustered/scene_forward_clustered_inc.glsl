@@ -213,10 +213,8 @@ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 //3 bits of stride
 #define INSTANCE_FLAGS_PARTICLE_TRAIL_MASK 0xFF
 
-#define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO (1 << 0)
+#include "scene_ssao_inc.glsl"
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL (1 << 1)
-#define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR (1 << 2)
-#define SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR (1 << 3)
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS (1 << 4)
 
 layout(set = 0, binding = 3, std430) restrict readonly buffer OmniLights {

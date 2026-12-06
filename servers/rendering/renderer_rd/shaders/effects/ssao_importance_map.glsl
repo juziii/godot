@@ -49,6 +49,9 @@ params;
 void main() {
 	// Pixel being shaded
 	ivec2 ssC = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(ssC, imageSize(dest_image)))) {
+		return;
+	}
 
 #ifdef GENERATE_MAP
 	// importance map stuff

@@ -461,7 +461,7 @@ void main() {
 	float out_weight;
 	vec4 out_edges;
 	ivec2 ssC = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(ssC, params.screen_size))) { //too large, do nothing
+	if (any(greaterThanEqual(ssC, imageSize(dest_image)))) {
 		return;
 	}
 

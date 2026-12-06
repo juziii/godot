@@ -39,9 +39,11 @@ using namespace RendererRD;
 TAA::TAA() {
 	Vector<String> taa_modes;
 	taa_modes.push_back("\n#define MODE_TAA_RESOLVE");
+	taa_modes.push_back("\n#define MODE_TAA_COPY_VELOCITY");
 	taa_shader.initialize(taa_modes);
 	shader_version = taa_shader.version_create();
 	pipeline = RD::get_singleton()->compute_pipeline_create(taa_shader.version_get_shader(shader_version, 0));
+	ridVelocityCopyPipeline = RD::get_singleton()->compute_pipeline_create(taa_shader.version_get_shader(shader_version, 1));
 }
 
 TAA::~TAA() {
@@ -92,7 +94,6 @@ void TAA::process(Ref<RenderSceneBuffersRD> p_render_buffers, RD::DataFormat p_f
 
 	uint32_t view_count = p_render_buffers->get_view_count();
 	Size2i internal_size = p_render_buffers->get_internal_size();
-	Size2i target_size = p_render_buffers->get_target_size();
 
 	bool just_allocated = false;
 	if (!p_render_buffers->has_texture(SNAME("taa"), SNAME("history"))) {
@@ -123,7 +124,15 @@ void TAA::process(Ref<RenderSceneBuffersRD> p_render_buffers, RD::DataFormat p_f
 		}
 
 		copy_effects->copy_to_rect(internal_texture, taa_history, Rect2(0, 0, internal_size.x, internal_size.y));
-		copy_effects->copy_to_rect(velocity_buffer, taa_prev_velocity, Rect2(0, 0, target_size.x, target_size.y));
+		RID ridCopyShader = taa_shader.version_get_shader(shader_version, 1);
+		RID ridCopySet = UniformSetCacheRD::get_singleton()->get_cache(ridCopyShader, 0,
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, { velocity_buffer }),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, { taa_prev_velocity }));
+		RD::ComputeListID nCopy = RD::get_singleton()->compute_list_begin();
+		RD::get_singleton()->compute_list_bind_compute_pipeline(nCopy, ridVelocityCopyPipeline);
+		RD::get_singleton()->compute_list_bind_uniform_set(nCopy, ridCopySet, 0);
+		RD::get_singleton()->compute_list_dispatch_threads(nCopy, internal_size.x, internal_size.y, 1);
+		RD::get_singleton()->compute_list_end();
 	}
 
 	RD::get_singleton()->draw_command_end_label();

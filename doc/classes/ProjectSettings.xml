@@ -3444,6 +3444,9 @@
 		<member name="rendering/reflections/specular_occlusion/enabled" type="bool" setter="" getter="" default="true">
 			If [code]true[/code], reduces reflections based on ambient light.
 		</member>
+		<member name="rendering/renderer/forward_plus/opaque_shading" type="int" setter="" getter="" default="0">
+			Selects how Forward+ shades opaque surfaces. [code]0[/code] uses forward shading. [code]1[/code] requests deferred shading for single-sample, single-view scenes with supported opaque materials, including GPU terrain. Directional, omni, and spot lights can cast shadow maps. Directional lights can also use screen-space contact shadows. The renderer uses forward shading for views that require unsupported features. Transparent surfaces use forward shading in both modes.
+		</member>
 		<member name="rendering/renderer/rendering_method" type="String" setter="" getter="" default="&quot;forward_plus&quot;">
 			Sets the renderer that will be used by the project. Options are:
 			[b]forward_plus[/b] (Forward+): High-end renderer designed for desktop devices. Has a higher base overhead, but scales well with complex scenes. Not suitable for older devices or mobile.

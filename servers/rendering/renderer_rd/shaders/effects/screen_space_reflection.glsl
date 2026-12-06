@@ -63,19 +63,23 @@ vec3 compute_screen_pos(vec3 pos) {
 	return screen_pos.xyz;
 }
 
+float fetch_neighbor_depth(ivec2 pixel_pos) {
+	return texelFetch(source_hiz, clamp(pixel_pos, ivec2(0), params.screen_size - 1), 0).x;
+}
+
 // https://habr.com/ru/articles/744336/
 vec3 compute_geometric_normal(ivec2 pixel_pos, float depth_c, vec3 view_c, float pixel_offset) {
 	vec4 H = vec4(
-			texelFetch(source_hiz, pixel_pos + ivec2(-1, 0), 0).x,
-			texelFetch(source_hiz, pixel_pos + ivec2(-2, 0), 0).x,
-			texelFetch(source_hiz, pixel_pos + ivec2(1, 0), 0).x,
-			texelFetch(source_hiz, pixel_pos + ivec2(2, 0), 0).x);
+			fetch_neighbor_depth(pixel_pos + ivec2(-1, 0)),
+			fetch_neighbor_depth(pixel_pos + ivec2(-2, 0)),
+			fetch_neighbor_depth(pixel_pos + ivec2(1, 0)),
+			fetch_neighbor_depth(pixel_pos + ivec2(2, 0)));
 
 	vec4 V = vec4(
-			texelFetch(source_hiz, pixel_pos + ivec2(0, -1), 0).x,
-			texelFetch(source_hiz, pixel_pos + ivec2(0, -2), 0).x,
-			texelFetch(source_hiz, pixel_pos + ivec2(0, 1), 0).x,
-			texelFetch(source_hiz, pixel_pos + ivec2(0, 2), 0).x);
+			fetch_neighbor_depth(pixel_pos + ivec2(0, -1)),
+			fetch_neighbor_depth(pixel_pos + ivec2(0, -2)),
+			fetch_neighbor_depth(pixel_pos + ivec2(0, 1)),
+			fetch_neighbor_depth(pixel_pos + ivec2(0, 2)));
 
 	vec2 he = abs((2.0 * H.xz - H.yw) - depth_c);
 	vec2 ve = abs((2.0 * V.xz - V.yw) - depth_c);
@@ -186,7 +190,8 @@ void main() {
 
 			vec2 cell_count = compute_cell_count(cur_level);
 			vec2 cell_index = floor(cur_screen_pos.xy * cell_count);
-			float cell_depth = texelFetch(source_hiz, ivec2(cell_index), cur_level).x;
+			ivec2 cell_texel = clamp(ivec2(cell_index), ivec2(0), ivec2(cell_count) - 1);
+			float cell_depth = texelFetch(source_hiz, cell_texel, cur_level).x;
 			float depth_t = (cell_depth - screen_pos.z) * screen_ray_dir.z; // Z is either -1.0 or 1.0 so we don't need to do a divide.
 
 			vec2 new_cell_index = cell_index + clamp(cell_step, vec2(0.0), vec2(1.0));
@@ -235,10 +240,11 @@ void main() {
 		// Hit validation logic is referenced from here:
 		// https://github.com/GPUOpen-Effects/FidelityFX-SSSR/blob/master/ffx-sssr/ffx_sssr.h
 
-		ivec2 cur_pixel_pos = ivec2(cur_screen_pos.xy * params.screen_size);
+		bool on_screen = all(greaterThanEqual(cur_screen_pos.xy, vec2(0.0))) && all(lessThan(cur_screen_pos.xy, vec2(1.0)));
+		ivec2 cur_pixel_pos = clamp(ivec2(cur_screen_pos.xy * params.screen_size), ivec2(0), params.screen_size - 1);
 
 		float hit_depth = texelFetch(source_hiz, cur_pixel_pos, 0).x;
-		if (t >= t_max || hit_depth == 0.0) {
+		if (!on_screen || t >= t_max || hit_depth == 0.0) {
 			validity = 0.0;
 		}
 

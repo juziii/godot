@@ -47,7 +47,7 @@ vec4 unpack_edges(float p_packed_val) {
 
 void main() {
 	ivec2 ssC = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(ssC, ivec2(1.0 / params.pixel_size)))) { //too large, do nothing
+	if (any(greaterThanEqual(ssC, imageSize(dest_image)))) {
 		return;
 	}
 

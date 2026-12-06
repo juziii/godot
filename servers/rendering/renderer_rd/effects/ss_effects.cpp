@@ -389,7 +389,7 @@ SSEffects::SSEffects() {
 	}
 }
 
-void SSEffects::allocate_last_frame_buffer(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_ssil, bool p_use_ssr) {
+bool SSEffects::allocate_last_frame_buffer(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_ssil, bool p_use_ssr) {
 	Size2i last_frame_size = p_render_buffers->get_internal_size();
 	uint32_t mipmaps = 1;
 	uint32_t view_count = p_render_buffers->get_view_count();
@@ -400,6 +400,12 @@ void SSEffects::allocate_last_frame_buffer(Ref<RenderSceneBuffersRD> p_render_bu
 
 	if (p_use_ssil) {
 		mipmaps = 6;
+	}
+
+	if (last_frame_size.x <= 0 || last_frame_size.y <= 0 || view_count == 0 ||
+			(mipmaps > 1 && uint32_t(MAX(last_frame_size.x, last_frame_size.y)) < (1u << (mipmaps - 1)))) {
+		p_render_buffers->clear_context(RB_SCOPE_SSLF);
+		return false;
 	}
 
 	bool should_create = true;
@@ -417,11 +423,18 @@ void SSEffects::allocate_last_frame_buffer(Ref<RenderSceneBuffersRD> p_render_bu
 		}
 
 		RID last_frame_texture = p_render_buffers->create_texture(RB_SCOPE_SSLF, RB_LAST_FRAME, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, last_frame_size, view_count, mipmaps);
-		RD::get_singleton()->texture_clear(last_frame_texture, Color(0, 0, 0, 0), 0, mipmaps, 0, view_count);
+		if (last_frame_texture.is_null() || RD::get_singleton()->texture_clear(last_frame_texture, Color(0, 0, 0, 0), 0, mipmaps, 0, view_count) != OK) {
+			p_render_buffers->clear_context(RB_SCOPE_SSLF);
+			return false;
+		}
 	}
+	return true;
 }
 
-void SSEffects::copy_internal_texture_to_last_frame(Ref<RenderSceneBuffersRD> p_render_buffers, CopyEffects &p_copy_effects) {
+bool SSEffects::copy_internal_texture_to_last_frame(Ref<RenderSceneBuffersRD> p_render_buffers, CopyEffects &p_copy_effects) {
+	if (!p_render_buffers->has_texture(RB_SCOPE_SSLF, RB_LAST_FRAME)) {
+		return false;
+	}
 	uint32_t mipmaps = p_render_buffers->get_texture_format(RB_SCOPE_SSLF, RB_LAST_FRAME).mipmaps;
 	for (uint32_t v = 0; v < p_render_buffers->get_view_count(); v++) {
 		for (uint32_t m = 0; m < mipmaps; m++) {
@@ -434,16 +447,24 @@ void SSEffects::copy_internal_texture_to_last_frame(Ref<RenderSceneBuffersRD> p_
 
 			RID dest = p_render_buffers->get_texture_slice(RB_SCOPE_SSLF, RB_LAST_FRAME, v, m);
 
+			if (!RD::get_singleton()->texture_is_valid(source) || !RD::get_singleton()->texture_is_valid(dest)) {
+				return false;
+			}
+
 			Size2i source_size = RD::get_singleton()->texture_size(source);
 			Size2i dest_size = RD::get_singleton()->texture_size(dest);
 
 			if (m == 0 && source_size == dest_size) {
-				p_copy_effects.copy_to_rect(source, dest, Rect2i(Vector2i(), source_size), false, false, false, false, false, true);
-			} else {
-				p_copy_effects.make_mipmap(source, dest, dest_size);
+				if (!p_copy_effects.copy_to_rect(source, dest, Rect2i(Vector2i(), source_size), false, false, false, false, false, true)) {
+					return false;
+				}
+			} else if (dest_size != Size2i(MAX(1, source_size.x / 2), MAX(1, source_size.y / 2)) ||
+					!p_copy_effects.make_mipmap(source, dest, dest_size)) {
+				return false;
 			}
 		}
 	}
+	return true;
 }
 
 SSEffects::~SSEffects() {
@@ -534,23 +555,32 @@ SSEffects::~SSEffects() {
 
 /* SS Downsampler */
 
-void SSEffects::downsample_depth(Ref<RenderSceneBuffersRD> p_render_buffers, uint32_t p_view, const Projection &p_projection) {
+bool SSEffects::downsample_depth(Ref<RenderSceneBuffersRD> p_render_buffers, uint32_t p_view, const Projection &p_projection) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-	ERR_FAIL_NULL(uniform_set_cache);
+	ERR_FAIL_NULL_V(uniform_set_cache, false);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
-	ERR_FAIL_NULL(material_storage);
+	ERR_FAIL_NULL_V(material_storage, false);
+	RD *rd = RD::get_singleton();
 
 	uint32_t view_count = p_render_buffers->get_view_count();
 	Size2i full_screen_size = p_render_buffers->get_internal_size();
 	Size2i size((full_screen_size.x + 1) / 2, (full_screen_size.y + 1) / 2);
+	constexpr uint32_t depth_mipmaps = 5;
+	constexpr int min_largest_axis = 1 << (depth_mipmaps - 1);
+	if (size.x <= 0 || size.y <= 0 || MAX(size.x, size.y) < min_largest_axis ||
+			!rd->texture_is_valid(p_render_buffers->get_depth_texture(p_view))) {
+		return false;
+	}
 
 	// Make sure our buffers exist, buffers are automatically cleared if view count or size changes.
 	if (!p_render_buffers->has_texture(RB_SCOPE_SSDS, RB_LINEAR_DEPTH)) {
-		p_render_buffers->create_texture(RB_SCOPE_SSDS, RB_LINEAR_DEPTH, RD::DATA_FORMAT_R16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, size, view_count * 4, 5);
+		RID texture = p_render_buffers->create_texture(RB_SCOPE_SSDS, RB_LINEAR_DEPTH, RD::DATA_FORMAT_R16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, size, view_count * 4, depth_mipmaps);
+		if (texture.is_null()) {
+			return false;
+		}
 	}
 
 	// Downsample and deinterleave the depth buffer for SSAO and SSIL
-	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 
 	int downsample_mode = SS_EFFECTS_DOWNSAMPLE;
 	bool use_mips = ssao_quality > RSE::ENV_SSAO_QUALITY_MEDIUM || ssil_quality > RSE::ENV_SSIL_QUALITY_MEDIUM;
@@ -580,9 +610,10 @@ void SSEffects::downsample_depth(Ref<RenderSceneBuffersRD> p_render_buffers, uin
 	}
 
 	RID shader = ss_effects.downsample_shader.version_get_shader(ss_effects.downsample_shader_version, downsample_mode);
+	if (shader.is_null()) {
+		return false;
+	}
 	int depth_index = use_half_size ? 1 : 0;
-
-	RD::get_singleton()->draw_command_begin_label("Downsample Depth");
 
 	RID downsample_uniform_set;
 	if (use_mips) {
@@ -596,6 +627,9 @@ void SSEffects::downsample_depth(Ref<RenderSceneBuffersRD> p_render_buffers, uin
 		// In this scenario `depth_index` will be 0.
 		for (int i = 0; i < (use_full_mips ? 4 : 3); i++) {
 			RID depth_mipmap = p_render_buffers->get_texture_slice(RB_SCOPE_SSDS, RB_LINEAR_DEPTH, p_view * 4, depth_index + i + 1, 4, 1);
+			if (!rd->texture_is_valid(depth_mipmap)) {
+				return false;
+			}
 
 			RD::Uniform u_depth;
 			u_depth.uniform_type = RD::UNIFORM_TYPE_IMAGE;
@@ -633,13 +667,28 @@ void SSEffects::downsample_depth(Ref<RenderSceneBuffersRD> p_render_buffers, uin
 
 	RID depth_texture = p_render_buffers->get_depth_texture(p_view);
 	RID depth_mipmap = p_render_buffers->get_texture_slice(RB_SCOPE_SSDS, RB_LINEAR_DEPTH, p_view * 4, depth_index, 4, 1);
+	if (!rd->texture_is_valid(depth_mipmap)) {
+		return false;
+	}
 
 	RD::Uniform u_depth_buffer(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, depth_texture }));
 	RD::Uniform u_depth_mipmap(RD::UNIFORM_TYPE_IMAGE, 0, Vector<RID>({ depth_mipmap }));
 
-	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, ss_effects.pipelines[downsample_mode].get_rid());
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_depth_buffer), 0);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 1, u_depth_mipmap), 1);
+	RID pipeline = ss_effects.pipelines[downsample_mode].get_rid();
+	RID input_set = uniform_set_cache->get_cache(shader, 0, u_depth_buffer);
+	RID output_set = uniform_set_cache->get_cache(shader, 1, u_depth_mipmap);
+	if (!rd->compute_pipeline_is_valid(pipeline) || !rd->uniform_set_is_valid(input_set) ||
+			!rd->uniform_set_is_valid(output_set) || (use_mips && !rd->uniform_set_is_valid(downsample_uniform_set))) {
+		return false;
+	}
+	RD::ComputeListID compute_list = rd->compute_list_begin();
+	if (compute_list == RD::INVALID_ID) {
+		return false;
+	}
+	rd->draw_command_begin_label("Downsample Depth");
+	rd->compute_list_bind_compute_pipeline(compute_list, pipeline);
+	rd->compute_list_bind_uniform_set(compute_list, input_set, 0);
+	rd->compute_list_bind_uniform_set(compute_list, output_set, 1);
 	if (use_mips) {
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, downsample_uniform_set, 2);
 	}
@@ -656,6 +705,7 @@ void SSEffects::downsample_depth(Ref<RenderSceneBuffersRD> p_render_buffers, uin
 	ss_effects.used_full_mips_last_frame = use_full_mips;
 	ss_effects.used_half_size_last_frame = use_half_size;
 	ss_effects.used_mips_last_frame = use_mips;
+	return true;
 }
 
 /* SSIL */
@@ -1159,32 +1209,80 @@ void SSEffects::ssao_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers
 	p_render_buffers->create_texture(RB_SCOPE_SSAO, RB_FINAL, RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1);
 }
 
-void SSEffects::generate_ssao(Ref<RenderSceneBuffersRD> p_render_buffers, SSAORenderBuffers &p_ssao_buffers, uint32_t p_view, RID p_normal_buffer, const Projection &p_projection, const SSAOSettings &p_settings) {
+RID SSEffects::generate_ssao(Ref<RenderSceneBuffersRD> p_render_buffers, SSAORenderBuffers &p_ssao_buffers, uint32_t p_view, RID p_normal_buffer, const Projection &p_projection, const SSAOSettings &p_settings) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-	ERR_FAIL_NULL(uniform_set_cache);
+	ERR_FAIL_NULL_V(uniform_set_cache, RID());
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
-	ERR_FAIL_NULL(material_storage);
+	ERR_FAIL_NULL_V(material_storage, RID());
+	RD *rd = RD::get_singleton();
+	if (!rd->texture_is_valid(p_normal_buffer) ||
+			!p_render_buffers->has_texture(RB_SCOPE_SSDS, RB_LINEAR_DEPTH) ||
+			!p_render_buffers->has_texture(RB_SCOPE_SSAO, RB_DEINTERLEAVED) ||
+			!p_render_buffers->has_texture(RB_SCOPE_SSAO, RB_DEINTERLEAVED_PONG) ||
+			!p_render_buffers->has_texture(RB_SCOPE_SSAO, RB_IMPORTANCE_MAP) ||
+			!p_render_buffers->has_texture(RB_SCOPE_SSAO, RB_IMPORTANCE_PONG) ||
+			!p_render_buffers->has_texture(RB_SCOPE_SSAO, RB_FINAL)) {
+		return RID();
+	}
 
 	// Obtain our (cached) buffer slices for the view we are rendering.
+	RID depth_texture_view = p_render_buffers->get_texture_slice(RB_SCOPE_SSDS, RB_LINEAR_DEPTH, p_view * 4, ssao_half_size ? 1 : 0, 4, 4);
 	RID ao_deinterleaved = p_render_buffers->get_texture_slice(RB_SCOPE_SSAO, RB_DEINTERLEAVED, p_view * 4, 0, 4, 1);
 	RID ao_pong = p_render_buffers->get_texture_slice(RB_SCOPE_SSAO, RB_DEINTERLEAVED_PONG, p_view * 4, 0, 4, 1);
 	RID importance_map = p_render_buffers->get_texture_slice(RB_SCOPE_SSAO, RB_IMPORTANCE_MAP, p_view, 0);
 	RID importance_pong = p_render_buffers->get_texture_slice(RB_SCOPE_SSAO, RB_IMPORTANCE_PONG, p_view, 0);
 	RID ao_final = p_render_buffers->get_texture_slice(RB_SCOPE_SSAO, RB_FINAL, p_view, 0);
+	if (!rd->texture_is_valid(depth_texture_view) || !rd->texture_is_valid(ao_deinterleaved) ||
+			!rd->texture_is_valid(ao_pong) || !rd->texture_is_valid(importance_map) ||
+			!rd->texture_is_valid(importance_pong) || !rd->texture_is_valid(ao_final)) {
+		return RID();
+	}
+	const RD::TextureFormat final_format = rd->texture_get_format(ao_final);
+	if (final_format.format != RD::DATA_FORMAT_R8_UNORM || final_format.texture_type != RD::TEXTURE_TYPE_2D ||
+			final_format.array_layers != 1 || final_format.samples != RD::TEXTURE_SAMPLES_1 ||
+			Size2i(final_format.width, final_format.height) != p_settings.full_screen_size) {
+		return RID();
+	}
 
 	RID ao_deinterleaved_slices[4];
 	RID ao_pong_slices[4];
 	for (uint32_t i = 0; i < 4; i++) {
 		ao_deinterleaved_slices[i] = p_render_buffers->get_texture_slice(RB_SCOPE_SSAO, RB_DEINTERLEAVED, p_view * 4 + i, 0);
 		ao_pong_slices[i] = p_render_buffers->get_texture_slice(RB_SCOPE_SSAO, RB_DEINTERLEAVED_PONG, p_view * 4 + i, 0);
+		if (!rd->texture_is_valid(ao_deinterleaved_slices[i]) || !rd->texture_is_valid(ao_pong_slices[i])) {
+			return RID();
+		}
 	}
 
-	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RID default_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	int interleave_variant = SSAO_INTERLEAVE_HALF;
+	if (ssao_quality == RSE::ENV_SSAO_QUALITY_LOW) {
+		interleave_variant = SSAO_INTERLEAVE;
+	} else if (ssao_quality >= RSE::ENV_SSAO_QUALITY_MEDIUM) {
+		interleave_variant = SSAO_INTERLEAVE_SMART;
+	}
+	const RID interleave_shader = ssao.interleave_shader.version_get_shader(ssao.interleave_shader_version, interleave_variant - SSAO_INTERLEAVE);
+	const RID interleave_pipeline = ssao.pipelines[interleave_variant].get_rid();
+	if (!rd->compute_pipeline_is_valid(interleave_pipeline) || interleave_shader.is_null()) {
+		return RID();
+	}
+	const RID interleave_source = ssao_quality > RSE::ENV_SSAO_QUALITY_VERY_LOW && ssao_blur_passes % 2 == 0 ? ao_deinterleaved : ao_pong;
+	RD::Uniform interleave_output(RD::UNIFORM_TYPE_IMAGE, 0, ao_final);
+	RD::Uniform interleave_input(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, interleave_source }));
+	const RID interleave_output_set = uniform_set_cache->get_cache(interleave_shader, 0, interleave_output);
+	const RID interleave_input_set = uniform_set_cache->get_cache(interleave_shader, 1, interleave_input);
+	if (!rd->uniform_set_is_valid(interleave_output_set) || !rd->uniform_set_is_valid(interleave_input_set)) {
+		return RID();
+	}
+
+	RD::ComputeListID compute_list = rd->compute_list_begin();
+	if (compute_list == RD::INVALID_ID) {
+		return RID();
+	}
 	memset(&ssao.gather_push_constant, 0, sizeof(SSAOGatherPushConstant));
 	/* FIRST PASS */
 
 	RID shader = ssao.gather_shader.version_get_shader(ssao.gather_shader_version, SSAO_GATHER);
-	RID default_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 
 	RD::get_singleton()->draw_command_begin_label("Process Screen-Space Ambient Occlusion");
 	/* SECOND PASS */
@@ -1241,8 +1339,6 @@ void SSEffects::generate_ssao(Ref<RenderSceneBuffersRD> p_render_buffers, SSAORe
 		// remember each instance of the uniform set.
 		RID gather_uniform_set;
 		{
-			RID depth_texture_view = p_render_buffers->get_texture_slice(RB_SCOPE_SSDS, RB_LINEAR_DEPTH, p_view * 4, ssao_half_size ? 1 : 0, 4, 4);
-
 			RD::Uniform u_depth_texture_view;
 			u_depth_texture_view.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
 			u_depth_texture_view.binding = 0;
@@ -1419,28 +1515,9 @@ void SSEffects::generate_ssao(Ref<RenderSceneBuffersRD> p_render_buffers, SSAORe
 		ssao.interleave_push_constant.pixel_size[1] = 1.0 / p_settings.full_screen_size.y;
 		ssao.interleave_push_constant.size_modifier = uint32_t(ssao_half_size ? 4 : 2);
 
-		shader = ssao.interleave_shader.version_get_shader(ssao.interleave_shader_version, 0);
-
-		int interleave_pipeline = SSAO_INTERLEAVE_HALF;
-		if (ssao_quality == RSE::ENV_SSAO_QUALITY_LOW) {
-			interleave_pipeline = SSAO_INTERLEAVE;
-		} else if (ssao_quality >= RSE::ENV_SSAO_QUALITY_MEDIUM) {
-			interleave_pipeline = SSAO_INTERLEAVE_SMART;
-		}
-
-		RID interleave_shader = ssao.interleave_shader.version_get_shader(ssao.interleave_shader_version, interleave_pipeline - SSAO_INTERLEAVE);
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, ssao.pipelines[interleave_pipeline].get_rid());
-
-		RD::Uniform u_upscale_buffer(RD::UNIFORM_TYPE_IMAGE, 0, Vector<RID>({ ao_final }));
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(interleave_shader, 0, u_upscale_buffer), 0);
-
-		if (ssao_quality > RSE::ENV_SSAO_QUALITY_VERY_LOW && ssao_blur_passes % 2 == 0) {
-			RD::Uniform u_ao(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, ao_deinterleaved }));
-			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(interleave_shader, 1, u_ao), 1);
-		} else {
-			RD::Uniform u_ao(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, ao_pong }));
-			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(interleave_shader, 1, u_ao), 1);
-		}
+		rd->compute_list_bind_compute_pipeline(compute_list, interleave_pipeline);
+		rd->compute_list_bind_uniform_set(compute_list, interleave_output_set, 0);
+		rd->compute_list_bind_uniform_set(compute_list, interleave_input_set, 1);
 
 		RD::get_singleton()->compute_list_set_push_constant(compute_list, &ssao.interleave_push_constant, sizeof(SSAOInterleavePushConstant));
 
@@ -1452,6 +1529,8 @@ void SSEffects::generate_ssao(Ref<RenderSceneBuffersRD> p_render_buffers, SSAORe
 
 	int zero[1] = { 0 };
 	RD::get_singleton()->buffer_update(ssao.importance_map_load_counter, 0, sizeof(uint32_t), &zero);
+	// Publish only the slice whose final dispatch was issued for this render call.
+	return ao_final;
 }
 
 /* Screen Space Reflection */
@@ -1460,13 +1539,18 @@ void SSEffects::ssr_set_half_size(bool p_half_size) {
 	ssr_half_size = p_half_size;
 }
 
-void SSEffects::ssr_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, SSRRenderBuffers &p_ssr_buffers, const RD::DataFormat p_color_format) {
+bool SSEffects::ssr_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, SSRRenderBuffers &p_ssr_buffers, const RD::DataFormat p_color_format) {
 	if (p_ssr_buffers.half_size != ssr_half_size) {
 		p_render_buffers->clear_context(RB_SCOPE_SSR);
 	}
 
 	Vector2i internal_size = p_render_buffers->get_internal_size();
 	p_ssr_buffers.size = ssr_half_size ? (internal_size / 2) : internal_size;
+
+	if (p_ssr_buffers.size.x <= 0 || p_ssr_buffers.size.y <= 0 || p_render_buffers->get_view_count() == 0) {
+		p_render_buffers->clear_context(RB_SCOPE_SSR);
+		return false;
+	}
 
 	uint32_t cur_width = p_ssr_buffers.size.width;
 	uint32_t cur_height = p_ssr_buffers.size.height;
@@ -1486,29 +1570,71 @@ void SSEffects::ssr_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers,
 
 	uint32_t view_count = p_render_buffers->get_view_count();
 
-	if (ssr_half_size) {
-		p_render_buffers->create_texture(RB_SCOPE_SSR, RB_NORMAL_ROUGHNESS, RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, p_ssr_buffers.size, view_count);
+	const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	const Size2i size = p_ssr_buffers.size;
+	const uint32_t levels = p_ssr_buffers.mipmaps;
+	if (p_render_buffers->create_texture(RB_SCOPE_SSR, RB_HIZ, RD::DATA_FORMAT_R32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, view_count, levels).is_null() ||
+			p_render_buffers->create_texture(RB_SCOPE_SSR, RB_SSR, p_color_format, usage, RD::TEXTURE_SAMPLES_1, size, view_count, levels).is_null() ||
+			p_render_buffers->create_texture(RB_SCOPE_SSR, RB_MIP_LEVEL, RD::DATA_FORMAT_R8_UNORM, usage, RD::TEXTURE_SAMPLES_1, size, view_count).is_null() ||
+			(ssr_half_size && (p_render_buffers->create_texture(RB_SCOPE_SSR, RB_NORMAL_ROUGHNESS, RD::DATA_FORMAT_R8G8B8A8_UNORM, usage, RD::TEXTURE_SAMPLES_1, size, view_count).is_null() || p_render_buffers->create_texture(RB_SCOPE_SSR, RB_FINAL, p_color_format, usage, RD::TEXTURE_SAMPLES_1, internal_size, view_count).is_null()))) {
+		p_render_buffers->clear_context(RB_SCOPE_SSR);
+		return false;
 	}
-
-	p_render_buffers->create_texture(RB_SCOPE_SSR, RB_HIZ, RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, p_ssr_buffers.size, view_count, p_ssr_buffers.mipmaps);
-	p_render_buffers->create_texture(RB_SCOPE_SSR, RB_SSR, p_color_format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, p_ssr_buffers.size, view_count, p_ssr_buffers.mipmaps);
-	p_render_buffers->create_texture(RB_SCOPE_SSR, RB_MIP_LEVEL, RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, p_ssr_buffers.size, view_count);
-
-	if (ssr_half_size) {
-		p_render_buffers->create_texture(RB_SCOPE_SSR, RB_FINAL, p_color_format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, internal_size, view_count);
-	}
+	return true;
 }
 
-void SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffers, SSRRenderBuffers &p_ssr_buffers, const RID *p_normal_roughness_slices, int p_max_steps, float p_fade_in, float p_fade_out, float p_tolerance, const Projection *p_projections, const Projection *p_reprojections, const Vector3 *p_eye_offsets, RendererRD::CopyEffects &p_copy_effects) {
-	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-	ERR_FAIL_NULL(uniform_set_cache);
-	MaterialStorage *material_storage = MaterialStorage::get_singleton();
-	ERR_FAIL_NULL(material_storage);
+static bool DispatchSsrPass(RID ridPipeline, RID ridSet, const void *pConstants, uint32_t nConstantSize, const Size2i &vSize) {
+	RD *pDevice = RD::get_singleton();
+	if (!pDevice->compute_pipeline_is_valid(ridPipeline) || !pDevice->uniform_set_is_valid(ridSet)) {
+		return false;
+	}
+	const RD::ComputeListID nList = pDevice->compute_list_begin();
+	if (nList == RD::INVALID_ID) {
+		return false;
+	}
+	pDevice->compute_list_bind_compute_pipeline(nList, ridPipeline);
+	pDevice->compute_list_bind_uniform_set(nList, ridSet, 0);
+	pDevice->compute_list_set_push_constant(nList, pConstants, nConstantSize);
+	pDevice->compute_list_dispatch_threads(nList, vSize.x, vSize.y, 1);
+	pDevice->compute_list_end();
+	return true;
+}
 
-	uint32_t view_count = p_render_buffers->get_view_count();
+bool SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffers, SSRRenderBuffers &p_ssr_buffers, const RID *p_normal_roughness_slices, int p_max_steps, float p_fade_in, float p_fade_out, float p_tolerance, const Projection *p_projections, const Projection *p_reprojections, const Vector3 *p_eye_offsets, RendererRD::CopyEffects &p_copy_effects) {
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL_V(uniform_set_cache, false);
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	ERR_FAIL_NULL_V(material_storage, false);
+
+	RD *rd = RD::get_singleton();
+	const Size2i internal_size = p_render_buffers->get_internal_size();
+	const uint32_t view_count = p_render_buffers->get_view_count();
+	if (view_count == 0 || view_count > 2 || p_ssr_buffers.size.x <= 0 || p_ssr_buffers.size.y <= 0 ||
+			p_ssr_buffers.half_size != ssr_half_size || !p_normal_roughness_slices || !p_projections || !p_reprojections || !p_eye_offsets ||
+			!p_render_buffers->has_texture(RB_SCOPE_SSLF, RB_LAST_FRAME)) {
+		return false;
+	}
+	const RD::TextureFormat history_format = p_render_buffers->get_texture_format(RB_SCOPE_SSLF, RB_LAST_FRAME);
+	const Size2i history_size(history_format.width, history_format.height);
+	const uint32_t history_mip = ssr_half_size && history_size != p_ssr_buffers.size ? 1 : 0;
+	if (history_format.mipmaps <= history_mip || history_format.array_layers != view_count ||
+			Size2i(MAX(1, history_size.x >> history_mip), MAX(1, history_size.y >> history_mip)) != p_ssr_buffers.size) {
+		return false;
+	}
+	for (uint32_t v = 0; v < view_count; v++) {
+		const RID depth = p_render_buffers->get_depth_texture(v);
+		if (!rd->texture_is_valid(depth) || !rd->texture_is_valid(p_normal_roughness_slices[v]) ||
+				rd->texture_size(depth) != internal_size || rd->texture_size(p_normal_roughness_slices[v]) != internal_size) {
+			return false;
+		}
+	}
+	const auto fail_stage = [rd]() {
+		rd->draw_command_end_label();
+		return false;
+	};
 	{
 		// Store some scene data in a UBO, in the near future we will use a UBO shared with other shaders
-		ScreenSpaceReflectionSceneData scene_data;
+		ScreenSpaceReflectionSceneData scene_data = {};
 
 		if (ssr.ubo.is_null()) {
 			ssr.ubo = RD::get_singleton()->uniform_buffer_create(sizeof(ScreenSpaceReflectionSceneData));
@@ -1529,11 +1655,17 @@ void SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 			scene_data.eye_offset[v][3] = 0.0f;
 		}
 
-		RD::get_singleton()->buffer_update(ssr.ubo, 0, sizeof(ScreenSpaceReflectionSceneData), &scene_data);
+		if (ssr.ubo.is_null() || rd->buffer_update(ssr.ubo, 0, sizeof(scene_data), &scene_data) != OK) {
+			return false;
+		}
 	}
 
 	RID linear_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+
+	if (linear_sampler.is_null() || nearest_sampler.is_null()) {
+		return false;
+	}
 
 	if (ssr_half_size) {
 		RD::get_singleton()->draw_command_begin_label("SSR Downsample");
@@ -1569,14 +1701,13 @@ void SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 			RD::Uniform u_dest_depth(RD::UNIFORM_TYPE_IMAGE, 2, dest_depth_texture);
 			RD::Uniform u_dest_normal_roughness(RD::UNIFORM_TYPE_IMAGE, 3, dest_normal_roughness_texture);
 
-			RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-
-			RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, ssr.downsample_pipelines[downsample_mode].get_rid());
-			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(downsample_shader, 0, u_source_depth, u_source_normal_roughness, u_dest_depth, u_dest_normal_roughness), 0);
-			RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-			RD::get_singleton()->compute_list_dispatch_threads(compute_list, push_constant.screen_size[0], push_constant.screen_size[1], 1);
-
-			RD::get_singleton()->compute_list_end();
+			if (downsample_shader.is_null() || !rd->texture_is_valid(dest_depth_texture) || !rd->texture_is_valid(dest_normal_roughness_texture)) {
+				return fail_stage();
+			}
+			const RID set = uniform_set_cache->get_cache(downsample_shader, 0, u_source_depth, u_source_normal_roughness, u_dest_depth, u_dest_normal_roughness);
+			if (!DispatchSsrPass(ssr.downsample_pipelines[downsample_mode].get_rid(), set, &push_constant, sizeof(push_constant), p_ssr_buffers.size)) {
+				return fail_stage();
+			}
 		}
 
 		RD::get_singleton()->draw_command_end_label();
@@ -1586,7 +1717,9 @@ void SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 		for (uint32_t v = 0; v < view_count; v++) {
 			RID src_texture = p_render_buffers->get_depth_texture(v);
 			RID dest_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_HIZ, v, 0);
-			p_copy_effects.copy_depth_to_rect(src_texture, dest_texture, Rect2i(Vector2i(), p_ssr_buffers.size));
+			if (!p_copy_effects.copy_depth_to_rect(src_texture, dest_texture, Rect2i(Vector2i(), p_ssr_buffers.size))) {
+				return fail_stage();
+			}
 		}
 
 		RD::get_singleton()->draw_command_end_label();
@@ -1610,7 +1743,10 @@ void SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 
 			RID dest = p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_HIZ, v, m);
 
-			Size2i parent_size = RD::get_singleton()->texture_size(source);
+			if (!rd->texture_is_valid(source)) {
+				return fail_stage();
+			}
+			Size2i parent_size = rd->texture_size(source);
 			bool is_width_odd = (parent_size.width % 2) != 0;
 			bool is_height_odd = (parent_size.height % 2) != 0;
 
@@ -1630,14 +1766,13 @@ void SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 			RD::Uniform u_source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>{ nearest_sampler, source });
 			RD::Uniform u_dest(RD::UNIFORM_TYPE_IMAGE, 1, dest);
 
-			RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-
-			RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, ssr.hiz_pipelines[hiz_mode].get_rid());
-			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(hiz_shader, 0, u_source, u_dest), 0);
-			RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-			RD::get_singleton()->compute_list_dispatch_threads(compute_list, push_constant.screen_size[0], push_constant.screen_size[1], 1);
-
-			RD::get_singleton()->compute_list_end();
+			if (hiz_shader.is_null() || !rd->texture_is_valid(dest)) {
+				return fail_stage();
+			}
+			const RID set = uniform_set_cache->get_cache(hiz_shader, 0, u_source, u_dest);
+			if (!DispatchSsrPass(ssr.hiz_pipelines[hiz_mode].get_rid(), set, &push_constant, sizeof(push_constant), Size2i(push_constant.screen_size[0], push_constant.screen_size[1]))) {
+				return fail_stage();
+			}
 		}
 	}
 
@@ -1648,10 +1783,6 @@ void SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 	RID ssr_shader = ssr.ssr_shader.version_get_shader(ssr.ssr_shader_version, 0);
 
 	for (uint32_t v = 0; v < view_count; v++) {
-		RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, ssr.ssr_pipeline.get_rid());
-
 		ScreenSpaceReflectionPushConstant push_constant;
 		push_constant.screen_size[0] = p_ssr_buffers.size.width;
 		push_constant.screen_size[1] = p_ssr_buffers.size.height;
@@ -1663,11 +1794,7 @@ void SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 		push_constant.orthogonal = p_projections[v].is_orthogonal();
 		push_constant.view_index = v;
 
-		RID last_frame_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSLF, RB_LAST_FRAME, v, 0);
-		if (ssr_half_size && RD::get_singleton()->texture_size(last_frame_texture) != p_ssr_buffers.size) {
-			// SSIL is likely also enabled. The texture we need is in the second mipmap in this case.
-			last_frame_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSLF, RB_LAST_FRAME, v, 1);
-		}
+		RID last_frame_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSLF, RB_LAST_FRAME, v, history_mip);
 
 		RID hiz_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_HIZ, v, 0, 1, p_ssr_buffers.mipmaps);
 		RID normal_roughness_texture = ssr_half_size ? p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_NORMAL_ROUGHNESS, v, 0) : p_normal_roughness_slices[v];
@@ -1680,12 +1807,14 @@ void SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 		RD::Uniform u_ssr(RD::UNIFORM_TYPE_IMAGE, 3, ssr_texture);
 		RD::Uniform u_mip_level(RD::UNIFORM_TYPE_IMAGE, 4, mip_level_texture);
 		RD::Uniform u_scene_data(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, ssr.ubo);
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(ssr_shader, 0, u_last_frame, u_hiz, u_normal_roughness, u_ssr, u_mip_level, u_scene_data), 0);
 
-		RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-		RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_ssr_buffers.size.width, p_ssr_buffers.size.height, 1);
-
-		RD::get_singleton()->compute_list_end();
+		if (ssr_shader.is_null() || !rd->texture_is_valid(last_frame_texture) || !rd->texture_is_valid(hiz_texture) || !rd->texture_is_valid(normal_roughness_texture) || !rd->texture_is_valid(ssr_texture) || !rd->texture_is_valid(mip_level_texture)) {
+			return fail_stage();
+		}
+		const RID set = uniform_set_cache->get_cache(ssr_shader, 0, u_last_frame, u_hiz, u_normal_roughness, u_ssr, u_mip_level, u_scene_data);
+		if (!DispatchSsrPass(ssr.ssr_pipeline.get_rid(), set, &push_constant, sizeof(push_constant), p_ssr_buffers.size)) {
+			return fail_stage();
+		}
 	}
 
 	RD::get_singleton()->draw_command_end_label();
@@ -1707,14 +1836,13 @@ void SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 			RD::Uniform u_source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>{ linear_sampler, source });
 			RD::Uniform u_dest(RD::UNIFORM_TYPE_IMAGE, 1, dest);
 
-			RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-
-			RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, ssr.filter_pipeline.get_rid());
-			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(filter_shader, 0, u_source, u_dest), 0);
-			RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-			RD::get_singleton()->compute_list_dispatch_threads(compute_list, push_constant.screen_size[0], push_constant.screen_size[1], 1);
-
-			RD::get_singleton()->compute_list_end();
+			if (filter_shader.is_null() || !rd->texture_is_valid(source) || !rd->texture_is_valid(dest)) {
+				return fail_stage();
+			}
+			const RID set = uniform_set_cache->get_cache(filter_shader, 0, u_source, u_dest);
+			if (!DispatchSsrPass(ssr.filter_pipeline.get_rid(), set, &push_constant, sizeof(push_constant), Size2i(push_constant.screen_size[0], push_constant.screen_size[1]))) {
+				return fail_stage();
+			}
 		}
 	}
 
@@ -1726,12 +1854,6 @@ void SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 		RID resolve_shader = ssr.resolve_shader.version_get_shader(ssr.resolve_shader_version, 0);
 
 		for (uint32_t v = 0; v < view_count; v++) {
-			RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-
-			RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, ssr.resolve_pipeline.get_rid());
-
-			Vector2i internal_size = p_render_buffers->get_internal_size();
-
 			ScreenSpaceReflectionResolvePushConstant push_constant;
 			push_constant.screen_size[0] = internal_size.x;
 			push_constant.screen_size[1] = internal_size.y;
@@ -1750,16 +1872,19 @@ void SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 			RD::Uniform u_ssr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>{ linear_sampler, ssr_texture });
 			RD::Uniform u_mip_level(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>{ nearest_sampler, mip_level_texture });
 			RD::Uniform u_output(RD::UNIFORM_TYPE_IMAGE, 6, output_texture);
-			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(resolve_shader, 0, u_depth, u_normal_roughness, u_depth_half, u_normal_roughness_half, u_ssr, u_mip_level, u_output), 0);
 
-			RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-			RD::get_singleton()->compute_list_dispatch_threads(compute_list, internal_size.width, internal_size.height, 1);
-
-			RD::get_singleton()->compute_list_end();
+			if (resolve_shader.is_null() || !rd->texture_is_valid(depth_half_texture) || !rd->texture_is_valid(normal_roughness_half_texture) || !rd->texture_is_valid(ssr_texture) || !rd->texture_is_valid(mip_level_texture) || !rd->texture_is_valid(output_texture)) {
+				return fail_stage();
+			}
+			const RID set = uniform_set_cache->get_cache(resolve_shader, 0, u_depth, u_normal_roughness, u_depth_half, u_normal_roughness_half, u_ssr, u_mip_level, u_output);
+			if (!DispatchSsrPass(ssr.resolve_pipeline.get_rid(), set, &push_constant, sizeof(push_constant), internal_size)) {
+				return fail_stage();
+			}
 		}
 
 		RD::get_singleton()->draw_command_end_label();
 	}
+	return true;
 }
 
 /* Screen Space Shadows */

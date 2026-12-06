@@ -340,11 +340,14 @@ RID RenderSceneBuffersRD::create_texture_from_format(const StringName &p_context
 		return named_textures[key].texture;
 	}
 
-	// Add a new entry..
+	const RID ridTexture = RD::get_singleton()->texture_create(p_texture_format, p_view);
+	if (ridTexture.is_null()) {
+		return RID();
+	}
 	NamedTexture &named_texture = named_textures[key];
 	named_texture.format = p_texture_format;
 	named_texture.is_unique = p_unique;
-	named_texture.texture = RD::get_singleton()->texture_create(p_texture_format, p_view);
+	named_texture.texture = ridTexture;
 
 	Array arr = { p_context, p_texture_name };
 	RD::get_singleton()->set_resource_name(named_texture.texture, String("RenderBuffer {0}/{1}").format(arr));
@@ -461,8 +464,11 @@ RID RenderSceneBuffersRD::get_texture_slice_view(const StringName &p_context, co
 	}
 
 	// create our slice
-	RID &slice = named_texture.slices[slice_key];
-	slice = RD::get_singleton()->texture_create_shared_from_slice(p_view, named_texture.texture, p_layer, p_mipmap, p_mipmaps, slice_type, p_layers);
+	const RID slice = RD::get_singleton()->texture_create_shared_from_slice(p_view, named_texture.texture, p_layer, p_mipmap, p_mipmaps, slice_type, p_layers);
+	if (slice.is_null()) {
+		return RID();
+	}
+	named_texture.slices.insert(slice_key, slice);
 
 	Array arr = {
 		p_context,

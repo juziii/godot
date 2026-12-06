@@ -43,6 +43,19 @@
 
 layout(local_size_x = GROUP_SIZE, local_size_y = GROUP_SIZE, local_size_z = 1) in;
 
+#ifdef MODE_TAA_COPY_VELOCITY
+// Both the viewport velocity and its history are RG16F. The generic HDR copy
+// uses an RGBA16F storage binding and cannot write this texture.
+layout(rg16f, set = 0, binding = 0) uniform restrict readonly image2D current_velocity;
+layout(rg16f, set = 0, binding = 1) uniform restrict writeonly image2D previous_velocity;
+
+void main() {
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (all(lessThan(pixel, imageSize(previous_velocity)))) {
+		imageStore(previous_velocity, pixel, imageLoad(current_velocity, pixel));
+	}
+}
+#else
 layout(rgba16f, set = 0, binding = 0) uniform restrict readonly image2D color_buffer;
 layout(set = 0, binding = 1) uniform sampler2D depth_buffer;
 layout(rg16f, set = 0, binding = 2) uniform restrict readonly image2D velocity_buffer;
@@ -383,3 +396,4 @@ void main() {
 	vec3 result = temporal_antialiasing(pos_group_top_left, pos_group, pos_screen, uv, history_buffer);
 	imageStore(output_buffer, ivec2(gl_GlobalInvocationID.xy), vec4(result, 1.0));
 }
+#endif // MODE_TAA_COPY_VELOCITY
