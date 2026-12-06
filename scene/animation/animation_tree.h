@@ -506,7 +506,12 @@ private:
 
 	mutable bool properties_dirty = true;
 	mutable bool validation_dirty = true;
+	mutable Ref<AnimationRootNode> prepared_parameter_root;
+	bool prepared_parameter_root_changed = false;
 
+	void _prepared_parameter_tree_changed();
+	void _finish_prepared_parameters(bool p_adopt) const;
+	void _build_parameter_layout(const Ref<AnimationRootNode> &p_root) const;
 	void _update_properties() const;
 	bool _is_parameter_property_writable(const Pair<Variant, bool> &p_property) const;
 	bool _can_assign_parameter_property(const Pair<Variant, bool> &p_property, const Variant &p_value) const;
@@ -588,6 +593,7 @@ public:
 	NodePath get_animation_player() const;
 
 	void set_root_animation_node(const Ref<AnimationRootNode> &p_animation_node);
+	bool prepare_detached_parameter_layout(const Ref<AnimationRootNode> &p_animation_node);
 	Ref<AnimationRootNode> get_root_animation_node() const;
 	bool set_parameter_group(const TypedArray<StringName> &p_parameter_names, const Variant &p_value);
 	int64_t bind_parameter_group(const TypedArray<StringName> &p_parameter_names);

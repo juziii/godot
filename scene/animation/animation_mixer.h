@@ -314,6 +314,7 @@ protected:
 	AHashMap<Animation::TrackCacheID, TrackCache *, HashHasher> track_cache;
 	AHashMap<Ref<Animation>, LocalVector<TrackCache *>> animation_track_num_to_track_cache;
 	AHashMap<Ref<Animation>, bool> animation_transform_only_cache;
+	Ref<AnimationLibraryTrackIndex> clip_track_index;
 	HashSet<TrackCache *> playing_caches;
 	Vector<Node *> playing_audio_stream_players;
 

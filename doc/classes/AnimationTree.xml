@@ -12,6 +12,14 @@
 		<link title="Third Person Shooter (TPS) Demo">https://godotengine.org/asset-library/asset/2710</link>
 	</tutorials>
 	<methods>
+		<method name="prepare_detached_parameter_layout">
+			<return type="bool" />
+			<param index="0" name="animation_node" type="AnimationRootNode" />
+			<description>
+				Builds the parameter layout for [param animation_node] under exclusive ownership. The tree must be outside the scene tree, inactive, and have an empty parameter table and no assigned root. Returns [code]true[/code] when preparation succeeds. A worker may prepare the layout before publishing the detached tree.
+				Assigning the same node to [member tree_root] reuses the layout. Changes to graph structure or an intervening animation parameter query invalidate the prepared layout.
+			</description>
+		</method>
 		<method name="set_parameter_group">
 			<return type="bool" />
 			<param index="0" name="parameter_names" type="Array[StringName]" />

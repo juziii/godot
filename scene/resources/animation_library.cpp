@@ -49,14 +49,21 @@ String AnimationLibrary::validate_library_name(const String &p_name) {
 Error AnimationLibrary::add_animation(const StringName &p_name, const Ref<Animation> &p_animation) {
 	ERR_FAIL_COND_V_MSG(!is_valid_animation_name(p_name), ERR_INVALID_PARAMETER, "Invalid animation name: '" + String(p_name) + "'.");
 	ERR_FAIL_COND_V(p_animation.is_null(), ERR_INVALID_PARAMETER);
-
 	if (animations.has(p_name)) {
 		animations[p_name]->disconnect_changed(callable_mp(this, &AnimationLibrary::_animation_changed));
-		animations.erase(p_name);
+		{
+			MutexLock lock(track_index_mutex);
+			animations.erase(p_name);
+			_invalidate_track_index();
+		}
 		emit_signal(SNAME("animation_removed"), p_name);
 	}
 
-	animations.insert(p_name, p_animation);
+	{
+		MutexLock lock(track_index_mutex);
+		animations.insert(p_name, p_animation);
+		_invalidate_track_index();
+	}
 	animations[p_name]->connect_changed(callable_mp(this, &AnimationLibrary::_animation_changed).bind(p_name));
 	emit_signal(SNAME("animation_added"), p_name);
 	notify_property_list_changed();
@@ -65,9 +72,12 @@ Error AnimationLibrary::add_animation(const StringName &p_name, const Ref<Animat
 
 void AnimationLibrary::remove_animation(const StringName &p_name) {
 	ERR_FAIL_COND_MSG(!animations.has(p_name), vformat("Animation not found: %s.", p_name));
-
 	animations[p_name]->disconnect_changed(callable_mp(this, &AnimationLibrary::_animation_changed));
-	animations.erase(p_name);
+	{
+		MutexLock lock(track_index_mutex);
+		animations.erase(p_name);
+		_invalidate_track_index();
+	}
 	emit_signal(SNAME("animation_removed"), p_name);
 	notify_property_list_changed();
 }
@@ -79,8 +89,12 @@ void AnimationLibrary::rename_animation(const StringName &p_name, const StringNa
 
 	animations[p_name]->disconnect_changed(callable_mp(this, &AnimationLibrary::_animation_changed));
 	animations[p_name]->connect_changed(callable_mp(this, &AnimationLibrary::_animation_changed).bind(p_new_name));
-	animations.insert(p_new_name, animations[p_name]);
-	animations.erase(p_name);
+	{
+		MutexLock lock(track_index_mutex);
+		animations.insert(p_new_name, animations[p_name]);
+		animations.erase(p_name);
+		_invalidate_track_index();
+	}
 	emit_signal(SNAME("animation_renamed"), p_name, p_new_name);
 }
 
@@ -105,7 +119,77 @@ TypedArray<StringName> AnimationLibrary::_get_animation_list() const {
 }
 
 void AnimationLibrary::_animation_changed(const StringName &p_name) {
+	{
+		MutexLock lock(track_index_mutex);
+		_invalidate_track_index();
+	}
 	emit_signal(SceneStringName(animation_changed), p_name);
+}
+
+void AnimationLibrary::_invalidate_track_index() {
+	track_index.unref();
+	track_index_revision++;
+}
+
+Ref<AnimationLibraryTrackIndex> AnimationLibrary::get_track_index() const {
+	MutexLock lock(track_index_mutex);
+	return track_index;
+}
+
+// The owner calls this after finishing the shared clip library. Main-thread
+// mixers keep using their ordinary path while a worker prepares the index.
+void AnimationLibrary::prepare_track_index() {
+	uint64_t revision;
+	LocalVector<Ref<Animation>> snapshot;
+	{
+		MutexLock lock(track_index_mutex);
+		if (track_index.is_valid()) {
+			return;
+		}
+		revision = track_index_revision;
+		for (const KeyValue<StringName, Ref<Animation>> &entry : animations) {
+			snapshot.push_back(entry.value);
+		}
+	}
+	Ref<AnimationLibraryTrackIndex> prepared;
+	prepared.instantiate();
+	HashSet<Animation::TrackCacheID> transforms[3];
+	for (const Ref<Animation> &animation : snapshot) {
+		if (prepared->clips.has(animation)) {
+			continue;
+		}
+		AnimationLibraryTrackIndex::Clip &clip = prepared->clips[animation];
+		const LocalVector<Animation::Track *> &tracks = animation->get_tracks();
+		clip.transform_only = !tracks.is_empty();
+		for (uint32_t i = 0; i < tracks.size(); i++) {
+			const Animation::Track *track = tracks[i];
+			const bool transform = track->type >= Animation::TYPE_POSITION_3D && track->type <= Animation::TYPE_SCALE_3D;
+			clip.transform_only &= transform;
+			if (track->type == Animation::TYPE_METHOD || track->type == Animation::TYPE_AUDIO) {
+				clip.event_tracks.push_back(i);
+			}
+			if (!track->enabled) {
+				continue;
+			}
+			if (track->type == Animation::TYPE_METHOD) {
+				for (int key = 0; key < animation->track_get_key_count(i); key++) {
+					prepared->methods.insert(animation->method_track_get_name(i, key));
+				}
+			}
+			if (transform) {
+				HashSet<Animation::TrackCacheID> &seen = transforms[track->type - Animation::TYPE_POSITION_3D];
+				if (seen.has(track->get_unique_id())) {
+					continue;
+				}
+				seen.insert(track->get_unique_id());
+			}
+			clip.setup_tracks.push_back(i);
+		}
+	}
+	MutexLock lock(track_index_mutex);
+	if (revision == track_index_revision && track_index.is_null()) {
+		track_index = prepared;
+	}
 }
 
 void AnimationLibrary::get_animation_list(LocalVector<StringName> *p_animations) const {
@@ -130,7 +214,11 @@ void AnimationLibrary::_set_data(const Dictionary &p_data) {
 	for (KeyValue<StringName, Ref<Animation>> &K : animations) {
 		K.value->disconnect_changed(callable_mp(this, &AnimationLibrary::_animation_changed));
 	}
-	animations.clear();
+	{
+		MutexLock lock(track_index_mutex);
+		animations.clear();
+		_invalidate_track_index();
+	}
 	for (const KeyValue<Variant, Variant> &kv : p_data) {
 		add_animation(kv.key, kv.value);
 	}
@@ -159,6 +247,7 @@ void AnimationLibrary::get_argument_options(const StringName &p_function, int p_
 #endif
 
 void AnimationLibrary::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("prepare_track_index"), &AnimationLibrary::prepare_track_index);
 	ClassDB::bind_method(D_METHOD("add_animation", "name", "animation"), &AnimationLibrary::add_animation);
 	ClassDB::bind_method(D_METHOD("remove_animation", "name"), &AnimationLibrary::remove_animation);
 	ClassDB::bind_method(D_METHOD("rename_animation", "name", "newname"), &AnimationLibrary::rename_animation);

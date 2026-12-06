@@ -30,9 +30,24 @@
 
 #pragma once
 
+#include "core/os/mutex.h"
+#include "core/templates/hash_map.h"
 #include "core/templates/rb_map.h"
 #include "core/variant/typed_array.h"
 #include "scene/resources/animation.h"
+
+// Clip data only. Resolved nodes, skeletons and TrackCache pointers stay in
+// their owning mixer.
+class AnimationLibraryTrackIndex : public RefCounted {
+public:
+	struct Clip {
+		LocalVector<int> setup_tracks;
+		LocalVector<int> event_tracks;
+		bool transform_only = false;
+	};
+	HashMap<Ref<Animation>, Clip> clips;
+	HashSet<StringName> methods;
+};
 
 class AnimationLibrary : public Resource {
 	GDCLASS(AnimationLibrary, Resource)
@@ -46,6 +61,10 @@ class AnimationLibrary : public Resource {
 
 	friend class AnimationMixer; // For faster access.
 	RBMap<StringName, Ref<Animation>, StringName::AlphCompare> animations;
+	mutable Mutex track_index_mutex;
+	uint64_t track_index_revision = 0;
+	Ref<AnimationLibraryTrackIndex> track_index;
+	void _invalidate_track_index();
 
 protected:
 	static void _bind_methods();
@@ -62,6 +81,8 @@ public:
 	Ref<Animation> get_animation(const StringName &p_name) const;
 	void get_animation_list(LocalVector<StringName> *p_animations) const;
 	int get_animation_list_size() const;
+	void prepare_track_index();
+	Ref<AnimationLibraryTrackIndex> get_track_index() const;
 
 #ifdef TOOLS_ENABLED
 	virtual void get_argument_options(const StringName &p_function, int p_idx, List<String> *r_options) const override;

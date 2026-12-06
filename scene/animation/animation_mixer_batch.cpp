@@ -40,12 +40,14 @@ bool AnimationMixer::_prepare_batch(double p_delta) {
     if (batch_bindings_checked) { batch_fallback_reason = batch_binding_reason; return batch_binding_reason.is_empty(); }
     batch_bindings_checked = true;
     batch_event_tracks.clear();
-    for (const KeyValue<StringName, AnimationData> &kv : animation_set) {
-        const Ref<Animation> &animation = kv.value.animation;
-        LocalVector<int> &indices = batch_event_tracks[animation];
-        for (int i = 0; i < animation->get_track_count(); i++) {
-            const Animation::TrackType type = animation->track_get_type(i);
-            if (type == Animation::TYPE_METHOD || type == Animation::TYPE_AUDIO) { indices.push_back(i); }
+    if (clip_track_index.is_null()) {
+        for (const KeyValue<StringName, AnimationData> &kv : animation_set) {
+            const Ref<Animation> &animation = kv.value.animation;
+            LocalVector<int> &indices = batch_event_tracks[animation];
+            for (int i = 0; i < animation->get_track_count(); i++) {
+                const Animation::TrackType type = animation->track_get_type(i);
+                if (type == Animation::TYPE_METHOD || type == Animation::TYPE_AUDIO) { indices.push_back(i); }
+            }
         }
     }
     for (const KeyValue<Animation::TrackCacheID, TrackCache *> &kv : track_cache) {
@@ -62,6 +64,17 @@ bool AnimationMixer::_prepare_batch(double p_delta) {
             batch_binding_reason = batch_fallback_reason;
             return false;
         }
+    }
+    if (clip_track_index.is_valid()) {
+        for (const StringName &method : clip_track_index->methods) {
+            if (!batch_safe_methods.has(method)) {
+                batch_fallback_reason = "Immediate method track requires synchronous evaluation";
+                batch_binding_reason = batch_fallback_reason;
+                return false;
+            }
+        }
+        batch_binding_reason = String();
+        return true;
     }
     for (const KeyValue<StringName, AnimationData> &kv : animation_set) {
         const Ref<Animation> &a = kv.value.animation;

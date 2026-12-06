@@ -427,6 +427,12 @@ const Ref<Animation> &AnimationMixer::get_animation_or_null(const StringName &p_
 }
 
 bool AnimationMixer::is_animation_transform_only(const Ref<Animation> &p_animation) const {
+	if (clip_track_index.is_valid()) {
+		const AnimationLibraryTrackIndex::Clip *clip = clip_track_index->clips.getptr(p_animation);
+		if (clip) {
+			return clip->transform_only;
+		}
+	}
 	const bool *transform_only = animation_transform_only_cache.getptr(p_animation);
 	return transform_only && *transform_only;
 }
@@ -612,6 +618,7 @@ void AnimationMixer::_clear_caches(bool p_clear_track_cache) {
 		memdelete(K.value);
 	}
 	track_cache.clear();
+	clip_track_index.unref();
 	animation_track_num_to_track_cache.clear();
 	animation_transform_only_cache.clear();
 	cache_valid = false;
@@ -724,9 +731,13 @@ bool AnimationMixer::_update_caches() {
 	if (has_reset_anim) {
 		reset_anim = get_animation(SceneStringName(RESET));
 	}
+	clip_track_index = animation_libraries.size() == 1 ? animation_libraries[0].library->get_track_index() : Ref<AnimationLibraryTrackIndex>();
 	for (const StringName &E : sname_list) {
 		const Ref<Animation> &anim = get_animation(E);
-		for (int i = 0; i < anim->get_track_count(); i++) {
+		const AnimationLibraryTrackIndex::Clip *indexed = clip_track_index.is_valid() ? clip_track_index->clips.getptr(anim) : nullptr;
+		const int count = indexed ? int(indexed->setup_tracks.size()) : anim->get_track_count();
+		for (int cursor = 0; cursor < count; cursor++) {
+			const int i = indexed ? indexed->setup_tracks[cursor] : cursor;
 			if (!anim->track_is_enabled(i)) {
 				continue;
 			}
@@ -1031,10 +1042,15 @@ bool AnimationMixer::_update_caches() {
 	}
 
 	animation_track_num_to_track_cache.clear();
-	for (const StringName &E : sname_list) {
-		const Ref<Animation> &anim = get_animation(E);
-		_create_track_num_to_track_cache_for_animation(anim);
+	animation_transform_only_cache.clear();
+	if (clip_track_index.is_null()) {
+		for (const StringName &E : sname_list) {
+			_create_track_num_to_track_cache_for_animation(get_animation(E));
+		}
 	}
+#ifndef _3D_DISABLED
+	batch_bindings_checked = false;
+#endif
 
 	track_count = idx;
 
@@ -1215,6 +1231,10 @@ void AnimationMixer::_blend_calc_total_weight() {
 		Span<real_t> track_weights = ai.playback_info.track_weights != nullptr ? *ai.playback_info.track_weights : Span<real_t>();
 
 		LocalVector<TrackCache *> *t_cache = animation_track_num_to_track_cache.getptr(a);
+		if (!t_cache && clip_track_index.is_valid() && clip_track_index->clips.has(a)) {
+			_create_track_num_to_track_cache_for_animation(a);
+			t_cache = animation_track_num_to_track_cache.getptr(a);
+		}
 		ERR_CONTINUE_EDMSG(!t_cache, "No animation in cache.");
 		LocalVector<TrackCache *> &track_num_to_track_cache = *t_cache;
 
@@ -1296,6 +1316,10 @@ void AnimationMixer::_blend_process(double p_delta, bool p_update_only) {
 		bool calc_root = !seeked || is_external_seeking;
 #endif // _3D_DISABLED
 		LocalVector<TrackCache *> *t_cache = animation_track_num_to_track_cache.getptr(a);
+		if (!t_cache && clip_track_index.is_valid() && clip_track_index->clips.has(a)) {
+			_create_track_num_to_track_cache_for_animation(a);
+			t_cache = animation_track_num_to_track_cache.getptr(a);
+		}
 		ERR_CONTINUE_EDMSG(!t_cache, "No animation in cache.");
 		LocalVector<TrackCache *> &track_num_to_track_cache = *t_cache;
 
@@ -1304,7 +1328,11 @@ void AnimationMixer::_blend_process(double p_delta, bool p_update_only) {
 		double a_length = a->get_length();
 		int count = tracks.size();
 #ifndef _3D_DISABLED
-		const LocalVector<int> *event_indices = batch_event_pass ? batch_event_tracks.getptr(a) : nullptr;
+		const LocalVector<int> *event_indices = nullptr;
+		if (batch_event_pass) {
+			const AnimationLibraryTrackIndex::Clip *clip = clip_track_index.is_valid() ? clip_track_index->clips.getptr(a) : nullptr;
+			event_indices = clip ? &clip->event_tracks : batch_event_tracks.getptr(a);
+		}
 		if (batch_event_pass) { count = event_indices ? event_indices->size() : 0; }
 #endif
 		for (int track_cursor = 0; track_cursor < count; track_cursor++) {

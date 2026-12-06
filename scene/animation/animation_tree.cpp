@@ -713,6 +713,8 @@ void AnimationRootNode::_animation_node_removed(const ObjectID &p_oid, const Str
 
 void AnimationTree::set_root_animation_node(const Ref<AnimationRootNode> &p_animation_node) {
 	finish_pending_animation();
+	const bool adopt_layout = prepared_parameter_root.is_valid() && prepared_parameter_root == p_animation_node && !prepared_parameter_root_changed;
+	_finish_prepared_parameters(adopt_layout);
 	if (root_animation_node.is_valid()) {
 		root_animation_node->disconnect(SNAME("tree_changed"), callable_mp(this, &AnimationTree::_tree_changed));
 		root_animation_node->disconnect(SNAME("node_updated"), callable_mp(this, &AnimationTree::_node_updated));
@@ -729,9 +731,45 @@ void AnimationTree::set_root_animation_node(const Ref<AnimationRootNode> &p_anim
 		root_animation_node->connect(SNAME("animation_node_removed"), callable_mp(this, &AnimationTree::_animation_node_removed));
 	}
 
-	properties_dirty = true;
+	properties_dirty = !adopt_layout;
+	if (adopt_layout) {
+		notify_property_list_changed();
+	}
 
 	update_configuration_warnings();
+}
+
+bool AnimationTree::prepare_detached_parameter_layout(const Ref<AnimationRootNode> &p_animation_node) {
+	// An exclusive owner can build the private instance/parameter tables before
+	// publishing this node. No root, processing, or property notifications are activated here.
+	if (is_inside_tree() || is_active() || p_animation_node.is_null() || root_animation_node.is_valid() || prepared_parameter_root.is_valid() || !property_map.is_empty()) {
+		return false;
+	}
+	_build_parameter_layout(p_animation_node);
+	prepared_parameter_root_changed = false;
+	prepared_parameter_root = p_animation_node;
+	prepared_parameter_root->connect(SNAME("tree_changed"), callable_mp(this, &AnimationTree::_prepared_parameter_tree_changed));
+	properties_dirty = true; // An intervening property query must still see the unbound node.
+	return true;
+}
+
+void AnimationTree::_prepared_parameter_tree_changed() {
+	prepared_parameter_root_changed = true;
+}
+
+void AnimationTree::_finish_prepared_parameters(bool p_adopt) const {
+	if (prepared_parameter_root.is_null()) {
+		return;
+	}
+	prepared_parameter_root->disconnect(SNAME("tree_changed"), callable_mp(const_cast<AnimationTree *>(this), &AnimationTree::_prepared_parameter_tree_changed));
+	prepared_parameter_root.unref();
+	if (!p_adopt) {
+		// Preparation only accepts a pristine parameter table.
+		property_map.clear();
+		properties.clear();
+		instance_map.clear();
+		instance_paths.clear();
+	}
 }
 
 Ref<AnimationRootNode> AnimationTree::get_root_animation_node() const {
@@ -960,7 +998,13 @@ void AnimationTree::_update_properties() const {
 	if (!properties_dirty) {
 		return;
 	}
+	_finish_prepared_parameters(false);
+	_build_parameter_layout(root_animation_node);
+	properties_dirty = false;
+	const_cast<AnimationTree *>(this)->notify_property_list_changed();
+}
 
+void AnimationTree::_build_parameter_layout(const Ref<AnimationRootNode> &p_root) const {
 	// The rebuild below may insert into property_map; bound parameter group
 	// pointers resolve against the previous table and must be rebound.
 	parameter_generation++;
@@ -971,8 +1015,8 @@ void AnimationTree::_update_properties() const {
 	instance_map.clear();
 	instance_paths.clear();
 
-	if (root_animation_node.is_valid()) {
-		_update_properties_for_node(Animation::PARAMETERS_BASE_PATH, root_animation_node);
+	if (p_root.is_valid()) {
+		_update_properties_for_node(Animation::PARAMETERS_BASE_PATH, p_root);
 
 		// Now that the properties and instances are stable, we can update them.
 		for (KeyValue<StringName, AnimationNodeInstance> &E : instance_map) {
@@ -1007,9 +1051,6 @@ void AnimationTree::_update_properties() const {
 		}
 	}
 
-	properties_dirty = false;
-
-	const_cast<AnimationTree *>(this)->notify_property_list_changed();
 }
 
 void AnimationTree::_update_connections() {
@@ -1114,11 +1155,21 @@ void AnimationTree::_setup_animation_player() {
 		if (root) {
 			set_root_node(get_path_to(root, true));
 		}
+		LocalVector<StringName> list;
+		player->get_animation_library_list(&list);
+		// Detached actors can already carry the exact indexed clip library on
+		// their tree. Its signals stay connected, including clip edits made
+		// before entry. Preserve the per-mixer list; scene bindings still reset.
+		if (list.size() == 1 && animation_libraries.size() == 1 &&
+				list[0] == animation_libraries[0].name &&
+				player->get_animation_library(list[0]) == animation_libraries[0].library &&
+				animation_libraries[0].library->get_track_index().is_valid()) {
+			clear_caches();
+			return;
+		}
 		while (animation_libraries.size()) {
 			remove_animation_library(animation_libraries[0].name);
 		}
-		LocalVector<StringName> list;
-		player->get_animation_library_list(&list);
 		for (const StringName &E : list) {
 			Ref<AnimationLibrary> lib = player->get_animation_library(E);
 			if (lib.is_valid()) {
@@ -1415,6 +1466,7 @@ String AnimationTree::get_editor_error_message() const {
 
 void AnimationTree::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_tree_root", "animation_node"), &AnimationTree::set_root_animation_node);
+	ClassDB::bind_method(D_METHOD("prepare_detached_parameter_layout", "animation_node"), &AnimationTree::prepare_detached_parameter_layout);
 	ClassDB::bind_method(D_METHOD("get_tree_root"), &AnimationTree::get_root_animation_node);
 	ClassDB::bind_method(D_METHOD("set_parameter_group", "parameter_names", "value"), &AnimationTree::set_parameter_group);
 	ClassDB::bind_method(D_METHOD("bind_parameter_group", "parameter_names"), &AnimationTree::bind_parameter_group);
