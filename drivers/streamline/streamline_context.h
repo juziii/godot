@@ -45,7 +45,7 @@ public:
 	PFun_slAllocateResources *slAllocateResources = nullptr;
 	PFun_slFreeResources *slFreeResources = nullptr;
 	PFun_slEvaluateFeature *slEvaluateFeature = nullptr;
-	PFun_slSetTag *slSetTag = nullptr;
+	PFun_slSetTagForFrame *slSetTagForFrame = nullptr;
 	PFun_slSetConstants *slSetConstants = nullptr;
 	PFun_slSetFeatureLoaded *slSetFeatureLoaded = nullptr;
 	PFun_slSetD3DDevice *slSetD3DDevice = nullptr;
@@ -134,6 +134,13 @@ public:
 	bool dlssg_active() const { return (uint32_t)dlssg_viewport != UINT_MAX; }
 	// Last reported DLSSGStatus bitmask, used to only log status changes.
 	uint32_t dlssg_last_status = 0;
+	bool dlssg_reported_state = false;
+	bool dlssg_reported_generated_frames = false;
+	uint64_t dlssg_report_start_msec = 0;
+	uint32_t dlssg_present_calls = 0;
+	uint32_t dlssg_presented_frames = 0;
+	uint32_t dlssg_generated_intervals = 0;
+	uint32_t dlssg_state_errors = 0;
 	void dlssg_report_status(const sl::ViewportHandle &p_viewport);
 
 #if STREAMLINE_ENABLED_VULKAN

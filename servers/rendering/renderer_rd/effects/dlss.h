@@ -85,7 +85,7 @@ public:
 
 	DLSSEffect();
 	~DLSSEffect();
-	DLSSContext *create_context(Size2i p_internal_size, Size2i p_target_size);
+	DLSSContext *create_context(Size2i p_internal_size, Size2i p_target_size, bool p_frame_generation);
 	void upscale(const DLSSContext::Parameters &p_params);
 	bool is_ready(DLSSContext *context);
 

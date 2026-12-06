@@ -63,6 +63,7 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/os/os.h"
 
 StreamlineContext &StreamlineContext::get() {
 	static StreamlineContext _context;
@@ -93,7 +94,7 @@ void StreamlineContext::load_functions(bool d3d12) {
 	this->slAllocateResources = SL_GETPROC(PFun_slAllocateResources, "slAllocateResources");
 	this->slFreeResources = SL_GETPROC(PFun_slFreeResources, "slFreeResources");
 	this->slEvaluateFeature = SL_GETPROC(PFun_slEvaluateFeature, "slEvaluateFeature");
-	this->slSetTag = SL_GETPROC(PFun_slSetTag, "slSetTag");
+	this->slSetTagForFrame = SL_GETPROC(PFun_slSetTagForFrame, "slSetTagForFrame");
 	this->slSetConstants = SL_GETPROC(PFun_slSetConstants, "slSetConstants");
 #undef SL_GETPROC
 
@@ -310,8 +311,42 @@ void StreamlineContext::dlssg_report_status(const sl::ViewportHandle &p_viewport
 	}
 
 	sl::DLSSGState state{};
-	if (slDLSSGGetState(p_viewport, state, nullptr) != sl::Result::eOk) {
+	sl::Result result = slDLSSGGetState(p_viewport, state, nullptr);
+	const bool verbose = OS::get_singleton()->is_stdout_verbose();
+	if (!dlssg_reported_state) {
+		print_verbose(vformat("Streamline: DLSS-G state on viewport %d: %s, status 0x%x, presented %d frames, maximum %d generated frames.", (uint32_t)p_viewport, result_to_string(result), (uint32_t)state.status, state.numFramesActuallyPresented, state.numFramesToGenerateMax));
+		dlssg_reported_state = true;
+		dlssg_report_start_msec = verbose ? OS::get_singleton()->get_ticks_msec() : 0;
+		dlssg_present_calls = 0;
+		dlssg_presented_frames = 0;
+		dlssg_generated_intervals = 0;
+		dlssg_state_errors = 0;
+	}
+	if (verbose) {
+		++dlssg_present_calls;
+		if (result == sl::Result::eOk) {
+			dlssg_presented_frames += state.numFramesActuallyPresented;
+			dlssg_generated_intervals += state.numFramesActuallyPresented > 1;
+		} else {
+			++dlssg_state_errors;
+		}
+		uint64_t now_msec = OS::get_singleton()->get_ticks_msec();
+		uint64_t sample_msec = now_msec - dlssg_report_start_msec;
+		if (sample_msec >= 2000) {
+			print_verbose(vformat("Streamline: DLSS-G sample %d ms, host presents=%d, actual frames=%d, intervals with extra frames=%d, state query errors=%d.", sample_msec, dlssg_present_calls, dlssg_presented_frames, dlssg_generated_intervals, dlssg_state_errors));
+			dlssg_report_start_msec = now_msec;
+			dlssg_present_calls = 0;
+			dlssg_presented_frames = 0;
+			dlssg_generated_intervals = 0;
+			dlssg_state_errors = 0;
+		}
+	}
+	if (result != sl::Result::eOk) {
 		return;
+	}
+	if (!dlssg_reported_generated_frames && state.numFramesActuallyPresented > 1) {
+		dlssg_reported_generated_frames = true;
+		print_verbose(vformat("Streamline: DLSS-G presented %d frames for one game frame.", state.numFramesActuallyPresented));
 	}
 
 	uint32_t status = (uint32_t)state.status;
@@ -512,14 +547,17 @@ void StreamlineContext::initialize(bool d3d12) {
 
 	pref.renderAPI = d3d12 ? sl::RenderAPI::eD3D12 : sl::RenderAPI::eVulkan;
 	pref.applicationId = 0x90d07004;
-	pref.flags = sl::PreferenceFlags::eAllowOTA | sl::PreferenceFlags::eLoadDownloadedPlugins | sl::PreferenceFlags::eDisableCLStateTracking;
+	pref.flags = sl::PreferenceFlags::eAllowOTA | sl::PreferenceFlags::eLoadDownloadedPlugins | sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
 
 	if (bool(GLOBAL_GET("rendering/streamline/streamline_log"))) {
 		pref.logLevel = sl::LogLevel::eVerbose;
-		pref.showConsole = true;
+		pref.logMessageCallback = [](sl::LogType p_type, const char *p_message) {
+			if (p_type != sl::LogType::eInfo) {
+				print_line(String("Streamline SDK: ") + String::utf8(p_message).strip_edges());
+			}
+		};
 	} else {
 		pref.logLevel = sl::LogLevel::eOff;
-		pref.showConsole = false;
 	}
 	sl::Result result = StreamlineContext::get().slInit(pref, sl::kSDKVersion);
 	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));

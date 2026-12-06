@@ -141,7 +141,7 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_fsr2(Rende
 
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_dlss(RendererRD::DLSSEffect *effect) {
 	if (dlss_context == nullptr) {
-		dlss_context = effect->create_context(render_buffers->get_internal_size(), render_buffers->get_target_size());
+		dlss_context = effect->create_context(render_buffers->get_internal_size(), render_buffers->get_target_size(), render_buffers->get_frame_generation());
 	}
 }
 

@@ -57,7 +57,7 @@ public:
 	sl::DLSSOptimalSettings currentOptimalSettings;
 	sl::DLSSDOptions currentDlssDOptions; // DLSS Ray Reconstruction options
 
-	DLSSContextInner();
+	explicit DLSSContextInner(bool p_frame_generation);
 	virtual ~DLSSContextInner();
 
 	sl::DLSSMode find_optimal_mode(uint32_t outputWidth, uint32_t outputHeight, uint32_t desiredWidth, uint32_t desiredHeight, sl::DLSSOptimalSettings &out_optimalSettings, bool use_dlss_rr = false) {
@@ -144,12 +144,29 @@ public:
 
 static Vector<unsigned int> g_dlss_freeViewportIndices;
 static unsigned int g_dlss_viewportIndex = 1;
+static constexpr uint32_t dlssg_primary_viewport = 0;
+static bool dlssg_primary_viewport_in_use = false;
 
 DLSSContextInner::~DLSSContextInner() {
-	g_dlss_freeViewportIndices.push_back((unsigned int)viewport);
+	// Switching away from DLSS can destroy the viewport before another upscale runs.
+	StreamlineContext &streamline = StreamlineContext::get();
+	if (streamline.dlssg_viewport == viewport) {
+		streamline.dlssg_disable();
+	}
+	if ((uint32_t)viewport == dlssg_primary_viewport) {
+		dlssg_primary_viewport_in_use = false;
+	} else {
+		g_dlss_freeViewportIndices.push_back((unsigned int)viewport);
+	}
 }
 
-DLSSContextInner::DLSSContextInner() {
+DLSSContextInner::DLSSContextInner(bool p_frame_generation) {
+	// Streamline expects the primary viewport's Frame Generation inputs to use handle 0.
+	if (p_frame_generation && !dlssg_primary_viewport_in_use) {
+		viewport = sl::ViewportHandle(dlssg_primary_viewport);
+		dlssg_primary_viewport_in_use = true;
+		return;
+	}
 	if (g_dlss_freeViewportIndices.size() == 0) {
 		g_dlss_freeViewportIndices.push_back(g_dlss_viewportIndex++);
 	}
@@ -172,8 +189,8 @@ DLSSEffect::~DLSSEffect() {
 	shaders.mvec_decode_shader.version_free(shaders.mvec_decode_version);
 }
 
-DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_size) {
-	DLSSContextInner *context = memnew(RendererRD::DLSSContextInner);
+DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_size, bool p_frame_generation) {
+	DLSSContextInner *context = memnew(RendererRD::DLSSContextInner(p_frame_generation));
 
 	context->currentDlssOptions.mode = context->find_optimal_mode(p_target_size.width, p_target_size.height, p_internal_size.width, p_internal_size.height, context->currentOptimalSettings);
 	context->currentDlssOptions.outputWidth = p_target_size.width;
@@ -457,7 +474,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 	}
 
 	// Tag resources
-	if (StreamlineContext::get().slSetTag != nullptr) {
+	if (StreamlineContext::get().slSetTagForFrame != nullptr) {
 		sl::Resource resources[10];
 		sl::ResourceTag resourceTags[10];
 		int numResources = 0;
@@ -477,16 +494,16 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 			assignResource(resources, resourceTags, numResources, p_params.dlss_rr_specular_motion_vectors, sl::kBufferTypeSpecularMotionVectors, sl::ResourceLifecycle::eValidUntilPresent);
 		}
 
-		sl::Result result = StreamlineContext::get().slSetTag(context->viewport, resourceTags, numResources, nativeCmdlist);
+		sl::Result result = StreamlineContext::get().slSetTagForFrame(*StreamlineContext::get().render_token, context->viewport, resourceTags, numResources, nativeCmdlist);
 		if (result != sl::Result::eOk) {
-			ERR_FAIL_MSG("Failed to call streamline slSetTag. Result: " + String(StreamlineContext::result_to_string(result)));
+			ERR_FAIL_MSG("Failed to call streamline slSetTagForFrame. Result: " + String(StreamlineContext::result_to_string(result)));
 		}
 	}
 
 	// Toggle DLSS Frame Generation (only enabled in game mode)
 	if (StreamlineContext::get().slDLSSGSetOptions != nullptr && StreamlineContext::get().is_game && StreamlineContext::get().streamline_capabilities.dlss_g_available) {
 		sl::DLSSGOptions dlssGOptions{};
-		bool wantActivateDLSSG = p_params.dlss_g;
+		bool wantActivateDLSSG = p_params.dlss_g && (uint32_t)context->viewport == dlssg_primary_viewport;
 		bool canActivateDLSSG = StreamlineContext::get().dlssg_delay == 0;
 
 		// DLSS-G presents magenta frames unless Reflex is running alongside it, so it needs both
@@ -497,7 +514,9 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 		}
 
 		// Reflex has to be turned on before frame generation starts, and stays on for as long as it runs.
-		StreamlineContext::get().reflex_set_required_by_dlssg(wantActivateDLSSG);
+		if (wantActivateDLSSG || StreamlineContext::get().dlssg_viewport == context->viewport) {
+			StreamlineContext::get().reflex_set_required_by_dlssg(wantActivateDLSSG);
+		}
 
 		// Disable previous DLSS-G context if needed
 		if (StreamlineContext::get().dlssg_viewport != sl::ViewportHandle(-1) && ((!wantActivateDLSSG && StreamlineContext::get().dlssg_viewport == context->viewport) || (wantActivateDLSSG && StreamlineContext::get().dlssg_viewport != context->viewport))) {
@@ -528,11 +547,8 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 			}
 
 			StreamlineContext::get().dlssg_viewport = context->viewport;
-		}
-
-		// Report why frame generation is failing instead of silently presenting magenta frames.
-		if (StreamlineContext::get().dlssg_viewport == context->viewport) {
-			StreamlineContext::get().dlssg_report_status(context->viewport);
+			StreamlineContext::get().dlssg_reported_state = false;
+			StreamlineContext::get().dlssg_reported_generated_frames = false;
 		}
 	}
 
@@ -575,9 +591,9 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 			assignResource(resources, resourceTags, numResources, p_params.output, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eOnlyValidNow);
 			assignResource(resources, resourceTags, numResources, p_params.output, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent);
 
-			sl::Result result = StreamlineContext::get().slSetTag(context->viewport, resourceTags, numResources, nativeCmdlist);
+			sl::Result result = StreamlineContext::get().slSetTagForFrame(*StreamlineContext::get().render_token, context->viewport, resourceTags, numResources, nativeCmdlist);
 			if (result != sl::Result::eOk) {
-				ERR_FAIL_MSG("Failed to call streamline slSetTag for NIS. Result: " + String(StreamlineContext::result_to_string(result)));
+				ERR_FAIL_MSG("Failed to call streamline slSetTagForFrame for NIS. Result: " + String(StreamlineContext::result_to_string(result)));
 			}
 		}
 
@@ -609,7 +625,7 @@ bool DLSSEffect::is_ready(DLSSContext *p_context) {
 #else
 DLSSEffect::DLSSEffect() {}
 DLSSEffect::~DLSSEffect() {}
-DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_size) {
+DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_size, bool p_frame_generation) {
 	return nullptr;
 }
 void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {}

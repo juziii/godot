@@ -140,6 +140,7 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 	}
 
 	sl::PCLMarker sl_marker = sl::PCLMarker::eMaximum;
+	sl::FrameToken *frame_token = nullptr;
 	switch (marker) {
 		case StreamlineMarkerType::STREAMLINE_MARKER_MODIFY_SWAPCHAIN:
 			sl_context.dlssg_disable();
@@ -162,32 +163,42 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			}
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_BEGIN_RENDER:
+			frame_token = sl_context.render_token;
 			sl_marker = sl::PCLMarker::eRenderSubmitStart;
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_END_RENDER:
+			frame_token = sl_context.render_token;
 			sl_marker = sl::PCLMarker::eRenderSubmitEnd;
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_BEGIN_SIMULATION:
+			frame_token = sl_context.last_token;
 			sl_marker = sl::PCLMarker::eSimulationStart;
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_END_SIMULATION:
+			frame_token = sl_context.last_token;
 			sl_marker = sl::PCLMarker::eSimulationEnd;
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_BEGIN_PRESENT:
+			frame_token = sl_context.render_token;
 			sl_marker = sl::PCLMarker::ePresentStart;
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_END_PRESENT:
+			frame_token = sl_context.render_token;
 			sl_marker = sl::PCLMarker::ePresentEnd;
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_PC_PING:
+			frame_token = sl_context.last_token;
 			sl_marker = sl::PCLMarker::ePCLatencyPing;
 			break;
 		default:
 			return;
 	}
 
-	if (sl_context.last_token && sl_marker != sl::PCLMarker::eMaximum) {
-		sl_context.pcl_marker(sl_context.last_token, sl_marker);
+	if (frame_token && sl_marker != sl::PCLMarker::eMaximum) {
+		sl_context.pcl_marker(frame_token, sl_marker);
+	}
+	if (marker == StreamlineMarkerType::STREAMLINE_MARKER_END_PRESENT && sl_context.dlssg_active()) {
+		sl_context.dlssg_report_status(sl_context.dlssg_viewport);
 	}
 #endif
 }
