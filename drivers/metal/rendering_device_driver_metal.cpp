@@ -2823,6 +2823,8 @@ bool RenderingDeviceDriverMetal::has_feature(Features p_feature) {
 		}
 		case SUPPORTS_GPU_MAPPABLE_BUFFER:
 			return true;
+		case SUPPORTS_DRAW_INDIRECT_COUNT:
+			return true;
 		default:
 			return false;
 	}

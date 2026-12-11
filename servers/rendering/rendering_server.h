@@ -315,6 +315,20 @@ public:
 	virtual Transform2D skeleton_bone_get_transform_2d(RID p_skeleton, int p_bone) const = 0;
 	virtual void skeleton_set_base_transform_2d(RID p_skeleton, const Transform2D &p_base_transform) = 0;
 
+	/* RIGID GPU SCENE API */
+
+	virtual RID rigid_scene_create() = 0;
+	virtual void rigid_scene_set_scenario(RID p_scene, RID p_scenario) = 0;
+	virtual void rigid_scene_set_enabled(RID p_scene, bool p_enabled) = 0;
+	virtual void rigid_scene_set_lod_bias(RID p_scene, float p_main_error_px, float p_shadow_error_px) = 0;
+	virtual void rigid_scene_bind_mesh_surface(RID p_scene, int p_surface_group_id, RID p_mesh, int p_surface) = 0;
+	virtual void rigid_scene_create_bucket(RID p_scene, int p_bucket_id, RID p_material, bool p_mirrored, uint32_t p_layers, int p_cast_shadow, bool p_non_uniform_scale) = 0;
+	virtual void rigid_scene_destroy_bucket(RID p_scene, int p_bucket_id) = 0;
+	virtual void rigid_scene_set_bucket_material(RID p_scene, int p_bucket_id, RID p_material) = 0;
+	virtual void rigid_scene_set_bucket_shader_parameter(RID p_scene, int p_bucket_id, const StringName &p_param, const Variant &p_value) = 0;
+	virtual void rigid_scene_update_instances_packed(RID p_scene, const PackedByteArray &p_packed_patches) = 0;
+	virtual void rigid_scene_free_instances(RID p_scene, const PackedInt32Array &p_handles) = 0;
+
 	/* LIGHT API */
 
 	virtual RID directional_light_create() = 0;

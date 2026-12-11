@@ -40,6 +40,7 @@
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
+#include "servers/rendering/renderer_rd/forward_clustered/rigid_gpu_scene_culler.h"
 #include "servers/rendering/renderer_rd/forward_clustered/DeferredOpaqueRD.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
@@ -283,8 +284,9 @@ protected:
 		bool use_directional_soft_shadow = false;
 		SceneShaderForwardClustered::ShaderSpecialization base_specialization = {};
 		bool use_material_feedback = false;
+		const LocalVector<RigidGPUSceneCuller::CullViewResult> *rigid_cull_results = nullptr;
 
-		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
+		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false, const LocalVector<RigidGPUSceneCuller::CullViewResult> *p_rigid_cull_results = nullptr) {
 			elements = p_elements;
 			element_info = p_element_info;
 			element_count = p_element_count;
@@ -302,6 +304,7 @@ protected:
 			use_directional_soft_shadow = p_use_directional_soft_shadows;
 			base_specialization = p_base_specialization;
 			use_material_feedback = p_use_material_feedback;
+			rigid_cull_results = p_rigid_cull_results;
 		}
 	};
 
@@ -503,6 +506,7 @@ protected:
 			bool flip_cull;
 
 			uint32_t uniform_buffer_index;
+			LocalVector<RigidGPUSceneCuller::CullViewResult> rigid_cull_results;
 		};
 
 		LocalVector<ShadowPass> shadow_passes;
@@ -569,12 +573,23 @@ protected:
 	void _render_list(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_Format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element);
 	void _render_list_with_draw_list(RenderListParameters *p_params, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags = RD::DRAW_DEFAULT_ALL, const Vector<Color> &p_clear_color_values = Vector<Color>(), float p_clear_depth_value = 0.0, uint32_t p_clear_stencil_value = 0, const Rect2 &p_region = Rect2());
 
+	RigidGPUSceneCuller *rigid_culler = nullptr;
+	RID active_rigid_scenario;
+	LocalVector<RigidGPUSceneCuller::CullViewResult> main_rigid_cull_results;
+
+	uint32_t _count_rigid_bucket_draws(const LocalVector<RigidGPUSceneCuller::CullViewResult> &p_results) const;
+	void _collect_rigid_scene_state_flags(const LocalVector<RigidGPUSceneCuller::CullViewResult> &p_results);
+	void _append_rigid_instance_data(RenderListType p_render_list, LocalVector<RigidGPUSceneCuller::CullViewResult> &p_results, int *p_render_info, uint32_t p_base_offset, bool p_flush);
+	void _append_rigid_instance_data_batch(RenderListType p_render_list, LocalVector<RigidGPUSceneCuller::CullViewResult *> &p_result_batches, int *p_render_info, uint32_t p_base_offset, bool p_flush);
+	String _resolve_rigid_bucket_draw(const RendererRD::RigidGPUSceneStorage::RigidBucket &p_bucket, PassMode p_pass_mode, uint32_t p_color_pass_flags, RD::FramebufferFormatID p_fb_format, bool p_reverse_cull, bool p_use_directional_soft_shadow, bool p_use_material_feedback, const SceneShaderForwardClustered::ShaderSpecialization &p_base_spec, bool p_deferred_gbuffer, bool p_force_wireframe, RID &r_pipeline, RID &r_vertex_array, RID &r_index_array, RID &r_material_uniform_set, SceneShaderForwardClustered::ShaderData *&r_shader, SceneShaderForwardClustered::MaterialData *&r_material, SceneShaderForwardClustered::ShaderSpecialization &r_spec, RD::PolygonCullMode &r_cull_mode, bool &r_is_ubershader, bool &r_is_prelit);
+	void _render_rigid_gpu_scene_buckets(RD::DrawListID p_draw_list, RD::FramebufferFormatID p_fb_format, const RenderListParameters *p_params, const LocalVector<RigidGPUSceneCuller::CullViewResult> &p_results, bool p_deferred_gbuffer = false);
+
 #pragma region Engine ZXB
 	// [ZXB] GPU-driven terrain: issues draw_list_draw_indirect for every registered terrain entry
 	// whose pass mode matches (color, depth variants, shadow). Reads RSG::scene (RendererSceneCull).
 #pragma endregion
 
-	void _fill_instance_data(RenderListType p_render_list, int *p_render_info = nullptr, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
+	void _fill_instance_data(RenderListType p_render_list, int *p_render_info = nullptr, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true, uint32_t p_extra_instance_data = 0);
 	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi = false, bool p_using_opaque_gi = false, bool p_using_motion_pass = false, bool p_append = false, bool p_alpha_only = false);
 
 	HashMap<Size2i, RID> sdfgi_framebuffer_size_cache;
@@ -909,7 +924,7 @@ protected:
 
 	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0, float p_screen_mesh_lod_threshold = 0.0, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D());
 	void _render_shadow_begin();
-	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D());
+	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D(), uint32_t p_light_cull_mask = 0xFFFFFFFFu);
 	void _render_shadow_process();
 	void _render_shadow_end();
 

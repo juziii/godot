@@ -584,6 +584,39 @@ public:
 		}
 	}
 
+	_FORCE_INLINE_ uint32_t mesh_surface_get_lod_count(void *p_surface) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		return s->lod_count;
+	}
+
+	_FORCE_INLINE_ float mesh_surface_get_lod_edge_length(void *p_surface, uint32_t p_lod) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		if (p_lod == 0) {
+			return 0.0f;
+		}
+		ERR_FAIL_UNSIGNED_INDEX_V(p_lod - 1, s->lod_count, 0.0f);
+		return s->lods[p_lod - 1].edge_length;
+	}
+
+	_FORCE_INLINE_ uint32_t mesh_surface_get_vertex_buffer_size(void *p_surface) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		return s->vertex_buffer_size;
+	}
+
+	_FORCE_INLINE_ uint32_t mesh_surface_get_attribute_buffer_size(void *p_surface) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		return s->attribute_buffer_size;
+	}
+
+	_FORCE_INLINE_ uint32_t mesh_surface_get_index_buffer_size(void *p_surface, uint32_t p_lod = 0) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		if (p_lod == 0) {
+			return s->index_buffer_size;
+		}
+		ERR_FAIL_UNSIGNED_INDEX_V(p_lod - 1, s->lod_count, 0);
+		return s->lods[p_lod - 1].index_buffer_size;
+	}
+
 	_FORCE_INLINE_ uint32_t mesh_surface_get_lod(void *p_surface, float p_model_scale, float p_distance_threshold, float p_mesh_lod_threshold, uint32_t &r_index_count) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 

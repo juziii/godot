@@ -60,6 +60,9 @@ void RenderingServerDefault::_free(RID p_rid) {
 	if (RSG::utilities->free(p_rid)) {
 		return;
 	}
+	if (RSG::rasterizer->rigid_scene_free(p_rid)) {
+		return;
+	}
 	if (RSG::canvas->free(p_rid)) {
 		return;
 	}
@@ -112,6 +115,8 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step, void 
 
 	GodotProfileZoneGrouped(_profile_zone, "scene->render_probes");
 	RSG::scene->render_probes();
+
+	RSG::rasterizer->prepare_frame();
 
 	GodotProfileZoneGrouped(_profile_zone, "viewport->draw_viewports");
 	RSG::viewport->draw_viewports(p_swap_buffers);

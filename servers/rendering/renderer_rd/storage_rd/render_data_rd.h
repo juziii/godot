@@ -92,6 +92,7 @@ public:
 	bool transparent_bg = false;
 	Rect2i render_region;
 	RID viewport;
+	RID scenario;
 
 	/* Shadow data */
 	const RendererSceneRender::RenderShadowData *render_shadows = nullptr;

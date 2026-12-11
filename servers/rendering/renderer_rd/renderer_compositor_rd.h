@@ -41,6 +41,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/rigid_gpu_scene_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/utilities.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -58,6 +59,7 @@ protected:
 	RendererRD::MaterialStorage *material_storage = nullptr;
 	RendererRD::MeshStorage *mesh_storage = nullptr;
 	RendererRD::ParticlesStorage *particles_storage = nullptr;
+	RendererRD::RigidGPUSceneStorage *rigid_scene_storage = nullptr;
 	RendererRD::TextureStorage *texture_storage = nullptr;
 	RendererRD::Utilities *utilities = nullptr;
 
@@ -131,6 +133,22 @@ public:
 	virtual RendererFog *get_fog() override { return fog; }
 	virtual RendererCanvasRender *get_canvas() override { return canvas; }
 	virtual RendererSceneRender *get_scene() override { return scene; }
+	RendererRD::RigidGPUSceneStorage *get_rigid_scene_storage() { return rigid_scene_storage; }
+
+	virtual void prepare_frame() override;
+	virtual RID rigid_scene_allocate() override;
+	virtual void rigid_scene_initialize(RID p_scene) override;
+	virtual bool rigid_scene_free(RID p_rid) override;
+	virtual void rigid_scene_set_scenario(RID p_scene, RID p_scenario) override;
+	virtual void rigid_scene_set_enabled(RID p_scene, bool p_enabled) override;
+	virtual void rigid_scene_set_lod_bias(RID p_scene, float p_main_error_px, float p_shadow_error_px) override;
+	virtual void rigid_scene_bind_mesh_surface(RID p_scene, int p_surface_group_id, RID p_mesh, int p_surface) override;
+	virtual void rigid_scene_create_bucket(RID p_scene, int p_bucket_id, RID p_material, bool p_mirrored, uint32_t p_layers, int p_cast_shadow, bool p_non_uniform_scale) override;
+	virtual void rigid_scene_destroy_bucket(RID p_scene, int p_bucket_id) override;
+	virtual void rigid_scene_set_bucket_material(RID p_scene, int p_bucket_id, RID p_material) override;
+	virtual void rigid_scene_set_bucket_shader_parameter(RID p_scene, int p_bucket_id, const StringName &p_param, const Variant &p_value) override;
+	virtual void rigid_scene_update_instances_packed(RID p_scene, const PackedByteArray &p_packed_patches) override;
+	virtual void rigid_scene_free_instances(RID p_scene, const PackedInt32Array &p_handles) override;
 
 	virtual void set_boot_image_with_stretch(const Ref<Image> &p_image, const Color &p_color, RSE::SplashStretchMode p_stretch_mode, bool p_use_filter) override;
 

@@ -1183,6 +1183,20 @@ public:
 
 	FUNC4S(set_boot_image_with_stretch, const Ref<Image> &, const Color &, RSE::SplashStretchMode, bool)
 
+	/* RIGID GPU SCENE API */
+
+	FUNCRIDSPLIT(rigid_scene)
+	FUNC2(rigid_scene_set_scenario, RID, RID)
+	FUNC2(rigid_scene_set_enabled, RID, bool)
+	FUNC3(rigid_scene_set_lod_bias, RID, float, float)
+	FUNC4(rigid_scene_bind_mesh_surface, RID, int, RID, int)
+	FUNC7(rigid_scene_create_bucket, RID, int, RID, bool, uint32_t, int, bool)
+	FUNC2(rigid_scene_destroy_bucket, RID, int)
+	FUNC3(rigid_scene_set_bucket_material, RID, int, RID)
+	FUNC4(rigid_scene_set_bucket_shader_parameter, RID, int, const StringName &, const Variant &)
+	FUNC2(rigid_scene_update_instances_packed, RID, const PackedByteArray &)
+	FUNC2(rigid_scene_free_instances, RID, const PackedInt32Array &)
+
 	/* STATUS INFORMATION */
 
 #undef server_name

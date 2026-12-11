@@ -122,6 +122,87 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 	RD::get_singleton()->draw_list_end();
 }
 
+void RendererCompositorRD::prepare_frame() {
+	if (rigid_scene_storage != nullptr) {
+		rigid_scene_storage->flush_pending_updates();
+	}
+}
+
+RID RendererCompositorRD::rigid_scene_allocate() {
+	ERR_FAIL_NULL_V(rigid_scene_storage, RID());
+	return rigid_scene_storage->rigid_scene_allocate();
+}
+
+void RendererCompositorRD::rigid_scene_initialize(RID p_scene) {
+	if (rigid_scene_storage != nullptr) {
+		rigid_scene_storage->rigid_scene_initialize(p_scene);
+	}
+}
+
+bool RendererCompositorRD::rigid_scene_free(RID p_rid) {
+	return rigid_scene_storage != nullptr && rigid_scene_storage->free(p_rid);
+}
+
+void RendererCompositorRD::rigid_scene_set_scenario(RID p_scene, RID p_scenario) {
+	if (rigid_scene_storage != nullptr) {
+		rigid_scene_storage->rigid_scene_set_scenario(p_scene, p_scenario);
+	}
+}
+
+void RendererCompositorRD::rigid_scene_set_enabled(RID p_scene, bool p_enabled) {
+	if (rigid_scene_storage != nullptr) {
+		rigid_scene_storage->rigid_scene_set_enabled(p_scene, p_enabled);
+	}
+}
+
+void RendererCompositorRD::rigid_scene_set_lod_bias(RID p_scene, float p_main_error_px, float p_shadow_error_px) {
+	if (rigid_scene_storage != nullptr) {
+		rigid_scene_storage->rigid_scene_set_lod_bias(p_scene, p_main_error_px, p_shadow_error_px);
+	}
+}
+
+void RendererCompositorRD::rigid_scene_bind_mesh_surface(RID p_scene, int p_surface_group_id, RID p_mesh, int p_surface) {
+	if (rigid_scene_storage != nullptr) {
+		rigid_scene_storage->rigid_scene_bind_mesh_surface(p_scene, p_surface_group_id, p_mesh, p_surface);
+	}
+}
+
+void RendererCompositorRD::rigid_scene_create_bucket(RID p_scene, int p_bucket_id, RID p_material, bool p_mirrored, uint32_t p_layers, int p_cast_shadow, bool p_non_uniform_scale) {
+	if (rigid_scene_storage != nullptr) {
+		rigid_scene_storage->rigid_scene_create_bucket(p_scene, p_bucket_id, p_material, p_mirrored, p_layers, p_cast_shadow, p_non_uniform_scale);
+	}
+}
+
+void RendererCompositorRD::rigid_scene_destroy_bucket(RID p_scene, int p_bucket_id) {
+	if (rigid_scene_storage != nullptr) {
+		rigid_scene_storage->rigid_scene_destroy_bucket(p_scene, p_bucket_id);
+	}
+}
+
+void RendererCompositorRD::rigid_scene_set_bucket_material(RID p_scene, int p_bucket_id, RID p_material) {
+	if (rigid_scene_storage != nullptr) {
+		rigid_scene_storage->rigid_scene_set_bucket_material(p_scene, p_bucket_id, p_material);
+	}
+}
+
+void RendererCompositorRD::rigid_scene_set_bucket_shader_parameter(RID p_scene, int p_bucket_id, const StringName &p_param, const Variant &p_value) {
+	if (rigid_scene_storage != nullptr) {
+		rigid_scene_storage->rigid_scene_set_bucket_shader_parameter(p_scene, p_bucket_id, p_param, p_value);
+	}
+}
+
+void RendererCompositorRD::rigid_scene_update_instances_packed(RID p_scene, const PackedByteArray &p_packed_patches) {
+	if (rigid_scene_storage != nullptr) {
+		rigid_scene_storage->rigid_scene_update_instances_packed(p_scene, p_packed_patches);
+	}
+}
+
+void RendererCompositorRD::rigid_scene_free_instances(RID p_scene, const PackedInt32Array &p_handles) {
+	if (rigid_scene_storage != nullptr) {
+		rigid_scene_storage->rigid_scene_free_instances(p_scene, p_handles);
+	}
+}
+
 void RendererCompositorRD::begin_frame(double frame_step) {
 	frame++;
 	delta = frame_step;
@@ -180,6 +261,7 @@ void RendererCompositorRD::finalize() {
 	memdelete(scene);
 	memdelete(canvas);
 	memdelete(fog);
+	memdelete(rigid_scene_storage);
 	memdelete(particles_storage);
 	memdelete(light_storage);
 	memdelete(mesh_storage);
@@ -371,6 +453,7 @@ RendererCompositorRD::RendererCompositorRD() {
 	mesh_storage = memnew(RendererRD::MeshStorage);
 	light_storage = memnew(RendererRD::LightStorage);
 	particles_storage = memnew(RendererRD::ParticlesStorage);
+	rigid_scene_storage = memnew(RendererRD::RigidGPUSceneStorage);
 	fog = memnew(RendererRD::Fog);
 	canvas = memnew(RendererCanvasRenderRD());
 	texture_storage->_tex_blit_shader_initialize();

@@ -184,6 +184,10 @@ uint sc_volumetric_fog_sampling() {
 	return (sc_packed_1() >> 13) & 3U;
 }
 
+bool sc_multimesh_non_uniform_normal() {
+	return ((sc_packed_1() >> 15) & 1U) != 0;
+}
+
 float sc_luminance_multiplier() {
 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
 	return 1.0;

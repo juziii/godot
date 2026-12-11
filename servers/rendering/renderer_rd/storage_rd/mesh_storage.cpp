@@ -378,8 +378,9 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 	const bool use_as_storage = (new_surface.skin_data.size() || mesh->blend_shape_count > 0);
 	const bool requested_storage_buffer = (new_surface.format & RSE::ARRAY_FLAG_USE_STORAGE_BUFFER);
-	BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
-	BitField<RD::BufferCreationBits> requested_storage_flag = requested_storage_buffer ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
+	const bool static_3d_triangles = (new_surface.primitive == RSE::PRIMITIVE_TRIANGLES) && !(new_surface.format & RSE::ARRAY_FLAG_USE_2D_VERTICES) && new_surface.skin_data.is_empty() && (mesh->blend_shape_count == 0);
+	BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer || static_3d_triangles) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
+	BitField<RD::BufferCreationBits> requested_storage_flag = (requested_storage_buffer || static_3d_triangles) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 	// Raytracing needs all geometry buffers usable as acceleration-structure build
 	// inputs and addressable via buffer device address for bindless closest-hit access.
 	if (RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE) || RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
