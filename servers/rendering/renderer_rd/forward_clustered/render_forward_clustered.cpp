@@ -431,7 +431,7 @@ String RenderForwardClustered::PrepareDeferredDraws(RenderListParameters &stPara
 				pReason = "repeat member color pass mismatch";
 			} else if (stMember.flags & GeometryInstanceSurfaceDataCache::FLAG_DEFERRED_MATERIAL_CHAIN) {
 				pReason = "material next-pass chain";
-			} else if (pInstance->mesh_instance.is_valid()) {
+			} else if (pInstance->mesh_instance.is_valid() || pInstance->uses_vertex_skinning) {
 				pReason = "deformed mesh instance";
 			} else if (pInstance->data->material_overlay.is_valid()) {
 				pReason = "material overlay";
@@ -544,13 +544,13 @@ String RenderForwardClustered::PrepareDeferredDraws(RenderListParameters &stPara
 			break;
 		}
 	}
-	if (stParams.rigid_cull_results && !stParams.rigid_cull_results->is_empty()) {
-		for (const RigidGPUSceneCuller::CullViewResult &res : *stParams.rigid_cull_results) {
+	if (stParams.gpu_scene_cull_results && !stParams.gpu_scene_cull_results->is_empty()) {
+		for (const GPUSceneCuller::CullViewResult &res : *stParams.gpu_scene_cull_results) {
 			if (!res.scene) {
 				continue;
 			}
-			for (const RigidGPUSceneCuller::CulledBucketDraw &draw : res.buckets) {
-				const RendererRD::RigidGPUSceneStorage::RigidBucket &bucket = res.scene->buckets[draw.bucket_index];
+			for (const GPUSceneCuller::CulledBucketDraw &draw : res.buckets) {
+				const RendererRD::GPUSceneStorage::GPUSceneBucket &bucket = res.scene->buckets[draw.bucket_index];
 				RID dummy_pipeline, dummy_va, dummy_ia, dummy_mat_set;
 				SceneShaderForwardClustered::ShaderData *dummy_shader = nullptr;
 				SceneShaderForwardClustered::MaterialData *dummy_mat = nullptr;
@@ -558,7 +558,7 @@ String RenderForwardClustered::PrepareDeferredDraws(RenderListParameters &stPara
 				RD::PolygonCullMode dummy_cull = RD::POLYGON_CULL_DISABLED;
 				bool dummy_uber = false;
 				bool bPrelit = false;
-				String err = _resolve_rigid_bucket_draw(bucket, stParams.pass_mode, stParams.color_pass_flags, nFormat, stParams.reverse_cull, stParams.use_directional_soft_shadow, stParams.use_material_feedback, stParams.base_specialization, true, false, dummy_pipeline, dummy_va, dummy_ia, dummy_mat_set, dummy_shader, dummy_mat, dummy_spec, dummy_cull, dummy_uber, bPrelit);
+				String err = _resolve_gpu_scene_bucket_draw(bucket, stParams.pass_mode, stParams.color_pass_flags, nFormat, stParams.reverse_cull, stParams.use_directional_soft_shadow, stParams.use_material_feedback, stParams.base_specialization, true, false, dummy_pipeline, dummy_va, dummy_ia, dummy_mat_set, dummy_shader, dummy_mat, dummy_spec, dummy_cull, dummy_uber, bPrelit);
 				if (!err.is_empty()) {
 					return err;
 				}
@@ -633,8 +633,8 @@ void RenderForwardClustered::DrawDeferredGeometry(const RenderListParameters &st
 			pDevice->draw_list_draw(nList, stDraw.ridIndexArray.is_valid(), stDraw.nInstances);
 		}
 	}
-	if (stParams.rigid_cull_results && !stParams.rigid_cull_results->is_empty()) {
-		_render_rigid_gpu_scene_buckets(nList, pDevice->framebuffer_get_format(ridFramebuffer), &stParams, *stParams.rigid_cull_results, true);
+	if (stParams.gpu_scene_cull_results && !stParams.gpu_scene_cull_results->is_empty()) {
+		_render_gpu_scene_buckets(nList, pDevice->framebuffer_get_format(ridFramebuffer), &stParams, *stParams.gpu_scene_cull_results, true);
 	}
 	pDevice->draw_list_end();
 	if (bRedraw) {
@@ -768,13 +768,16 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 
 		pipeline_key.primitive_type = surf->primitive;
 
-		RID xforms_uniform_set = surf->owner->transforms_uniform_set;
+		const bool surface_vertex_skinning = surf->owner->uses_vertex_skinning && ((mesh_storage->mesh_surface_get_format(mesh_surface) & RSE::ARRAY_FORMAT_BONES) != 0);
+		RID xforms_uniform_set = surface_vertex_skinning ? mesh_storage->skeleton_get_global_palette_uniform_set(scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET) : surf->owner->transforms_uniform_set;
 
 		SceneShaderForwardClustered::ShaderSpecialization pipeline_specialization = p_params->base_specialization;
 		pipeline_specialization.multimesh = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH);
 		pipeline_specialization.multimesh_format_2d = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D);
 		pipeline_specialization.multimesh_has_color = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR);
 		pipeline_specialization.multimesh_has_custom_data = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA);
+		pipeline_specialization.vertex_skinning = surface_vertex_skinning;
+		pipeline_specialization.vertex_skinning_8_bones = surface_vertex_skinning && mesh_storage->mesh_surface_uses_8_bone_weights(mesh_surface);
 		pipeline_specialization.material_feedback = p_params->use_material_feedback && surf->material->material_feedback_rid.is_valid();
 
 		if constexpr (p_pass_mode == PASS_MODE_COLOR) {
@@ -1044,28 +1047,28 @@ void RenderForwardClustered::_render_list_with_draw_list(RenderListParameters *p
 
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_framebuffer, p_draw_flags, p_clear_color_values, p_clear_depth_value, p_clear_stencil_value, p_region);
 	_render_list(draw_list, fb_format, p_params, 0, p_params->element_count);
-	if (p_params->rigid_cull_results && !p_params->rigid_cull_results->is_empty()) {
-		_render_rigid_gpu_scene_buckets(draw_list, fb_format, p_params, *p_params->rigid_cull_results, false);
+	if (p_params->gpu_scene_cull_results && !p_params->gpu_scene_cull_results->is_empty()) {
+		_render_gpu_scene_buckets(draw_list, fb_format, p_params, *p_params->gpu_scene_cull_results, false);
 	}
 	RD::get_singleton()->draw_list_end();
 }
 
-uint32_t RenderForwardClustered::_count_rigid_bucket_draws(const LocalVector<RigidGPUSceneCuller::CullViewResult> &p_results) const {
+uint32_t RenderForwardClustered::_count_gpu_scene_bucket_draws(const LocalVector<GPUSceneCuller::CullViewResult> &p_results) const {
 	uint32_t total = 0;
-	for (const RigidGPUSceneCuller::CullViewResult &res : p_results) {
+	for (const GPUSceneCuller::CullViewResult &res : p_results) {
 		total += res.buckets.size();
 	}
 	return total;
 }
 
-void RenderForwardClustered::_collect_rigid_scene_state_flags(const LocalVector<RigidGPUSceneCuller::CullViewResult> &p_results) {
+void RenderForwardClustered::_collect_gpu_scene_state_flags(const LocalVector<GPUSceneCuller::CullViewResult> &p_results) {
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
-	for (const RigidGPUSceneCuller::CullViewResult &res : p_results) {
+	for (const GPUSceneCuller::CullViewResult &res : p_results) {
 		if (!res.scene) {
 			continue;
 		}
-		for (const RigidGPUSceneCuller::CulledBucketDraw &draw : res.buckets) {
-			const RendererRD::RigidGPUSceneStorage::RigidBucket &bucket = res.scene->buckets[draw.bucket_index];
+		for (const GPUSceneCuller::CulledBucketDraw &draw : res.buckets) {
+			const RendererRD::GPUSceneStorage::GPUSceneBucket &bucket = res.scene->buckets[draw.bucket_index];
 			RID mat_rid = bucket.material.is_valid() ? bucket.material : scene_shader.default_material;
 			SceneShaderForwardClustered::MaterialData *mat = static_cast<SceneShaderForwardClustered::MaterialData *>(material_storage->material_get_data(mat_rid, RendererRD::MaterialStorage::SHADER_TYPE_3D));
 			if (!mat || !mat->shader_data) {
@@ -1091,34 +1094,34 @@ void RenderForwardClustered::_collect_rigid_scene_state_flags(const LocalVector<
 	}
 }
 
-void RenderForwardClustered::_append_rigid_instance_data(RenderListType p_render_list, LocalVector<RigidGPUSceneCuller::CullViewResult> &p_results, int *p_render_info, uint32_t p_base_offset, bool p_flush) {
-	thread_local LocalVector<RigidGPUSceneCuller::CullViewResult *> single_batch;
+void RenderForwardClustered::_append_gpu_scene_instance_data(RenderListType p_render_list, LocalVector<GPUSceneCuller::CullViewResult> &p_results, int *p_render_info, uint32_t p_base_offset, bool p_flush) {
+	thread_local LocalVector<GPUSceneCuller::CullViewResult *> single_batch;
 	single_batch.clear();
 	for (uint32_t i = 0; i < p_results.size(); i++) {
 		single_batch.push_back(&p_results[i]);
 	}
-	_append_rigid_instance_data_batch(p_render_list, single_batch, p_render_info, p_base_offset, p_flush);
+	_append_gpu_scene_instance_data_batch(p_render_list, single_batch, p_render_info, p_base_offset, p_flush);
 }
 
-void RenderForwardClustered::_append_rigid_instance_data_batch(RenderListType p_render_list, LocalVector<RigidGPUSceneCuller::CullViewResult *> &p_result_batches, int *p_render_info, uint32_t p_base_offset, bool p_flush) {
-	uint32_t total_rigid_slots = 0;
-	for (const RigidGPUSceneCuller::CullViewResult *res : p_result_batches) {
+void RenderForwardClustered::_append_gpu_scene_instance_data_batch(RenderListType p_render_list, LocalVector<GPUSceneCuller::CullViewResult *> &p_result_batches, int *p_render_info, uint32_t p_base_offset, bool p_flush) {
+	uint32_t total_gpu_scene_slots = 0;
+	for (const GPUSceneCuller::CullViewResult *res : p_result_batches) {
 		if (res) {
-			total_rigid_slots += res->buckets.size();
+			total_gpu_scene_slots += res->buckets.size();
 		}
 	}
-	if (total_rigid_slots == 0) {
+	if (total_gpu_scene_slots == 0) {
 		if (p_flush && scene_state.instance_buffer[p_render_list].get_size(0u) > 0u) {
 			RD::get_singleton()->buffer_flush(scene_state.instance_buffer[p_render_list]._get(0u));
 		}
 		return;
 	}
 
-	uint32_t total_needed = p_base_offset + total_rigid_slots;
+	uint32_t total_needed = p_base_offset + total_gpu_scene_slots;
 	scene_state.grow_instance_buffer(p_render_list, total_needed, p_base_offset != 0u);
 	if (!scene_state.curr_gpu_ptr[p_render_list]) {
 		if (p_base_offset > 0u) {
-			_fill_instance_data(p_render_list, nullptr, 0, int32_t(p_base_offset), false, total_rigid_slots);
+			_fill_instance_data(p_render_list, nullptr, 0, int32_t(p_base_offset), false, total_gpu_scene_slots);
 		} else {
 			scene_state.curr_gpu_ptr[p_render_list] = reinterpret_cast<SceneState::InstanceData *>(scene_state.instance_buffer[p_render_list].map_raw_for_upload(0u));
 		}
@@ -1126,13 +1129,13 @@ void RenderForwardClustered::_append_rigid_instance_data_batch(RenderListType p_
 
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 	uint32_t write_idx = p_base_offset;
-	for (RigidGPUSceneCuller::CullViewResult *res : p_result_batches) {
+	for (GPUSceneCuller::CullViewResult *res : p_result_batches) {
 		if (!res || !res->scene) {
 			continue;
 		}
 		for (uint32_t i = 0; i < res->buckets.size(); i++) {
-			RigidGPUSceneCuller::CulledBucketDraw &draw = res->buckets[i];
-			const RendererRD::RigidGPUSceneStorage::RigidBucket &bucket = res->scene->buckets[draw.bucket_index];
+			GPUSceneCuller::CulledBucketDraw &draw = res->buckets[i];
+			const RendererRD::GPUSceneStorage::GPUSceneBucket &bucket = res->scene->buckets[draw.bucket_index];
 
 			SceneState::InstanceData instance_data{};
 			RendererRD::MaterialStorage::store_transform_transposed_3x4(Transform3D(), instance_data.transform);
@@ -1167,8 +1170,8 @@ void RenderForwardClustered::_append_rigid_instance_data_batch(RenderListType p_
 	}
 
 	if (p_render_info) {
-		p_render_info[RSE::VIEWPORT_RENDER_INFO_OBJECTS_IN_FRAME] += total_rigid_slots;
-		p_render_info[RSE::VIEWPORT_RENDER_INFO_DRAW_CALLS_IN_FRAME] += total_rigid_slots;
+		p_render_info[RSE::VIEWPORT_RENDER_INFO_OBJECTS_IN_FRAME] += total_gpu_scene_slots;
+		p_render_info[RSE::VIEWPORT_RENDER_INFO_DRAW_CALLS_IN_FRAME] += total_gpu_scene_slots;
 	}
 
 	if (p_flush) {
@@ -1176,11 +1179,11 @@ void RenderForwardClustered::_append_rigid_instance_data_batch(RenderListType p_
 	}
 }
 
-String RenderForwardClustered::_resolve_rigid_bucket_draw(const RendererRD::RigidGPUSceneStorage::RigidBucket &p_bucket, PassMode p_pass_mode, uint32_t p_color_pass_flags, RD::FramebufferFormatID p_fb_format, bool p_reverse_cull, bool p_use_directional_soft_shadow, bool p_use_material_feedback, const SceneShaderForwardClustered::ShaderSpecialization &p_base_spec, bool p_deferred_gbuffer, bool p_force_wireframe, RID &r_pipeline, RID &r_vertex_array, RID &r_index_array, RID &r_material_uniform_set, SceneShaderForwardClustered::ShaderData *&r_shader, SceneShaderForwardClustered::MaterialData *&r_material, SceneShaderForwardClustered::ShaderSpecialization &r_spec, RD::PolygonCullMode &r_cull_mode, bool &r_is_ubershader, bool &r_is_prelit) {
+String RenderForwardClustered::_resolve_gpu_scene_bucket_draw(const RendererRD::GPUSceneStorage::GPUSceneBucket &p_bucket, PassMode p_pass_mode, uint32_t p_color_pass_flags, RD::FramebufferFormatID p_fb_format, bool p_reverse_cull, bool p_use_directional_soft_shadow, bool p_use_material_feedback, const SceneShaderForwardClustered::ShaderSpecialization &p_base_spec, bool p_deferred_gbuffer, bool p_force_wireframe, RID &r_pipeline, RID &r_vertex_array, RID &r_index_array, RID &r_material_uniform_set, SceneShaderForwardClustered::ShaderData *&r_shader, SceneShaderForwardClustered::MaterialData *&r_material, SceneShaderForwardClustered::ShaderSpecialization &r_spec, RD::PolygonCullMode &r_cull_mode, bool &r_is_ubershader, bool &r_is_prelit) {
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
-	RendererRD::RigidGPUSceneStorage *storage = RendererRD::RigidGPUSceneStorage::get_singleton();
+	RendererRD::GPUSceneStorage *storage = RendererRD::GPUSceneStorage::get_singleton();
 	if (!storage || !storage->is_supported()) {
-		return "rigid gpu scene unsupported";
+		return "gpu_scene unsupported";
 	}
 
 	RID mat_rid = p_bucket.material.is_valid() ? p_bucket.material : scene_shader.default_material;
@@ -1236,11 +1239,11 @@ String RenderForwardClustered::_resolve_rigid_bucket_draw(const RendererRD::Rigi
 	if (p_deferred_gbuffer) {
 		r_is_prelit = !shader->bDeferredSurface;
 		if (r_is_prelit && !shader->bDeferredPrelitSurface) {
-			return vformat("unsupported rigid material for deferred (%s)", shader->path);
+			return vformat("unsupported gpu_scene material for deferred (%s)", shader->path);
 		}
 		if ((shader->ubo_size || !shader->texture_uniforms.is_empty() || material_uniform_set.is_valid()) &&
 				!RD::get_singleton()->uniform_set_is_valid(material_uniform_set)) {
-			return "rigid geometry material bindings";
+			return "gpu_scene geometry material bindings";
 		}
 		pipeline_key.version = r_is_prelit ? SceneShaderForwardClustered::PIPELINE_VERSION_GBUFFER_PRELIT : SceneShaderForwardClustered::PIPELINE_VERSION_GBUFFER;
 		if (p_color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS) {
@@ -1286,7 +1289,7 @@ String RenderForwardClustered::_resolve_rigid_bucket_draw(const RendererRD::Rigi
 				pipeline_key.version = SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_SDF;
 			} break;
 			default: {
-				return "unsupported rigid pass mode";
+				return "unsupported gpu_scene pass mode";
 			}
 		}
 	}
@@ -1350,10 +1353,10 @@ String RenderForwardClustered::_resolve_rigid_bucket_draw(const RendererRD::Rigi
 		}
 	}
 
-	return "rigid geometry PSO pending or failed";
+	return "gpu_scene geometry PSO pending or failed";
 }
 
-void RenderForwardClustered::_render_rigid_gpu_scene_buckets(RD::DrawListID p_draw_list, RD::FramebufferFormatID p_fb_format, const RenderListParameters *p_params, const LocalVector<RigidGPUSceneCuller::CullViewResult> &p_results, bool p_deferred_gbuffer) {
+void RenderForwardClustered::_render_gpu_scene_buckets(RD::DrawListID p_draw_list, RD::FramebufferFormatID p_fb_format, const RenderListParameters *p_params, const LocalVector<GPUSceneCuller::CullViewResult> &p_results, bool p_deferred_gbuffer) {
 	RD *rd = RD::get_singleton();
 	bool should_request_redraw = false;
 
@@ -1363,7 +1366,7 @@ void RenderForwardClustered::_render_rigid_gpu_scene_buckets(RD::DrawListID p_dr
 	RID prev_xforms_set;
 	RID prev_material_set;
 
-	for (const RigidGPUSceneCuller::CullViewResult &res : p_results) {
+	for (const GPUSceneCuller::CullViewResult &res : p_results) {
 		if (!res.scene || res.buckets.is_empty() || !res.transforms_uniform_set.is_valid() ||
 				!res.indirect_cmds_buffer.is_valid() || !res.bucket_draw_counts_buffer.is_valid()) {
 			continue;
@@ -1374,8 +1377,8 @@ void RenderForwardClustered::_render_rigid_gpu_scene_buckets(RD::DrawListID p_dr
 			prev_xforms_set = res.transforms_uniform_set;
 		}
 
-		for (const RigidGPUSceneCuller::CulledBucketDraw &draw : res.buckets) {
-			const RendererRD::RigidGPUSceneStorage::RigidBucket &bucket = res.scene->buckets[draw.bucket_index];
+		for (const GPUSceneCuller::CulledBucketDraw &draw : res.buckets) {
+			const RendererRD::GPUSceneStorage::GPUSceneBucket &bucket = res.scene->buckets[draw.bucket_index];
 
 			RID pipeline_rd;
 			RID vertex_array_rd;
@@ -1388,7 +1391,7 @@ void RenderForwardClustered::_render_rigid_gpu_scene_buckets(RD::DrawListID p_dr
 			bool is_ubershader = false;
 			bool is_prelit = false;
 
-			String err = _resolve_rigid_bucket_draw(bucket, p_params->pass_mode, p_params->color_pass_flags, p_fb_format, p_params->reverse_cull, p_params->use_directional_soft_shadow, p_params->use_material_feedback, p_params->base_specialization, p_deferred_gbuffer, p_params->force_wireframe, pipeline_rd, vertex_array_rd, index_array_rd, material_uniform_set, shader, mat, spec, cull_mode, is_ubershader, is_prelit);
+			String err = _resolve_gpu_scene_bucket_draw(bucket, p_params->pass_mode, p_params->color_pass_flags, p_fb_format, p_params->reverse_cull, p_params->use_directional_soft_shadow, p_params->use_material_feedback, p_params->base_specialization, p_deferred_gbuffer, p_params->force_wireframe, pipeline_rd, vertex_array_rd, index_array_rd, material_uniform_set, shader, mat, spec, cull_mode, is_ubershader, is_prelit);
 			if (!err.is_empty() || pipeline_rd.is_null() || vertex_array_rd.is_null() || index_array_rd.is_null()) {
 				continue;
 			}
@@ -1632,6 +1635,11 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 #endif
 
 		instance_data.set_compressed_aabb(surface_aabb);
+		uint32_t packed_skin = 0;
+		if (inst->uses_vertex_skinning && ((format & RSE::ARRAY_FORMAT_BONES) != 0)) {
+			packed_skin = RendererRD::MeshStorage::get_singleton()->skeleton_get_global_palette_packed(inst->data->skeleton);
+		}
+		memcpy(&instance_data.compressed_aabb_position[3], &packed_skin, sizeof(uint32_t));
 		instance_data.material_feedback_index = material_feedback_index;
 		instance_data.set_uv_scale(uv_scale);
 
@@ -1640,7 +1648,7 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 		const bool cant_repeat = instance_data.flags & INSTANCE_DATA_FLAG_MULTIMESH || inst->mesh_instance.is_valid();
 
 		if (prev_surface != nullptr && !cant_repeat && (!color_list || prev_surface->color_pass_inclusion_mask == surface->color_pass_inclusion_mask) &&
-				prev_surface->sort.sort_key1 == surface->sort.sort_key1 && prev_surface->sort.sort_key2 == surface->sort.sort_key2 && prev_surface->uses_lightmap_specular == surface->uses_lightmap_specular && inst->mirror == prev_surface->owner->mirror && repeats < RenderElementInfo::MAX_REPEATS) {
+				prev_surface->sort.sort_key1 == surface->sort.sort_key1 && prev_surface->sort.sort_key2 == surface->sort.sort_key2 && prev_surface->uses_lightmap_specular == surface->uses_lightmap_specular && inst->mirror == prev_surface->owner->mirror && inst->uses_vertex_skinning == prev_surface->owner->uses_vertex_skinning && repeats < RenderElementInfo::MAX_REPEATS) {
 			//this element is the same as the previous one, count repeats to draw it using instancing
 			repeats++;
 		} else {
@@ -1764,7 +1772,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 				bool has_mesh_instance = inst->mesh_instance.is_valid();
 				bool uses_particles = inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES;
 				bool is_multimesh_with_motion = !uses_particles && (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) && mesh_storage->_multimesh_uses_motion_vectors_offsets(inst->data->base);
-				bool is_dynamic = transform_changed || has_mesh_instance || uses_particles || is_multimesh_with_motion;
+				bool is_dynamic = transform_changed || has_mesh_instance || inst->uses_vertex_skinning || uses_particles || is_multimesh_with_motion;
 				if (p_pass_mode == PASS_MODE_COLOR && p_using_motion_pass) {
 					uses_motion = is_dynamic;
 				} else if (is_dynamic) {
@@ -2809,11 +2817,11 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
 	scene_state.used_uniform_buffer_count = 0;
 
-	if (rigid_culler) {
-		rigid_culler->begin_frame(RSG::rasterizer->get_frame_number());
+	if (gpu_scene_culler) {
+		gpu_scene_culler->begin_frame(RSG::rasterizer->get_frame_number());
 	}
-	active_rigid_scenario = p_render_data ? p_render_data->scenario : RID();
-	main_rigid_cull_results.clear();
+	active_gpu_scene_scenario = p_render_data ? p_render_data->scenario : RID();
+	main_gpu_scene_cull_results.clear();
 
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
@@ -3033,28 +3041,29 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		scene_shader.enable_oit_shader_group();
 	}
 
-	uint32_t rigid_opaque_count = 0;
-	if (rigid_culler && active_rigid_scenario.is_valid()) {
-		RigidGPUSceneCuller::ViewCullParams main_cull_params;
+	uint32_t gpu_scene_opaque_count = 0;
+	if (gpu_scene_culler && active_gpu_scene_scenario.is_valid()) {
+		GPUSceneCuller::ViewCullParams main_cull_params;
 		main_cull_params.cam_projection = p_render_data->scene_data->cam_projection;
 		main_cull_params.cam_transform = p_render_data->scene_data->cam_transform;
 		main_cull_params.lod_cam_position = p_render_data->scene_data->cam_transform.origin;
 		main_cull_params.lod_distance_multiplier = p_render_data->scene_data->lod_distance_multiplier;
 		main_cull_params.screen_mesh_lod_threshold = p_render_data->scene_data->screen_mesh_lod_threshold;
 		main_cull_params.viewport_width = screen_size.width;
+		main_cull_params.cull_viewport_width = screen_size.width;
 		main_cull_params.visible_layers = p_render_data->scene_data->camera_visible_layers;
 		main_cull_params.is_orthogonal = p_render_data->scene_data->cam_orthogonal;
 		main_cull_params.is_shadow = false;
 		main_cull_params.write_motion_vectors = motion_vectors_required;
-		rigid_culler->cull_scenes(active_rigid_scenario, main_cull_params, main_rigid_cull_results);
-		_collect_rigid_scene_state_flags(main_rigid_cull_results);
-		rigid_opaque_count = _count_rigid_bucket_draws(main_rigid_cull_results);
+		gpu_scene_culler->cull_scenes(active_gpu_scene_scenario, main_cull_params, main_gpu_scene_cull_results);
+		_collect_gpu_scene_state_flags(main_gpu_scene_cull_results);
+		gpu_scene_opaque_count = _count_gpu_scene_bucket_draws(main_gpu_scene_cull_results);
 	}
 
 	int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
-	_fill_instance_data(RENDER_LIST_OPAQUE, render_info, 0, -1, rigid_opaque_count == 0u, rigid_opaque_count);
-	if (rigid_opaque_count > 0u) {
-		_append_rigid_instance_data(RENDER_LIST_OPAQUE, main_rigid_cull_results, render_info, render_list[RENDER_LIST_OPAQUE].elements.size(), true);
+	_fill_instance_data(RENDER_LIST_OPAQUE, render_info, 0, -1, gpu_scene_opaque_count == 0u, gpu_scene_opaque_count);
+	if (gpu_scene_opaque_count > 0u) {
+		_append_gpu_scene_instance_data(RENDER_LIST_OPAQUE, main_gpu_scene_cull_results, render_info, render_list[RENDER_LIST_OPAQUE].elements.size(), true);
 	}
 	_fill_instance_data(RENDER_LIST_MOTION, render_info);
 	_fill_instance_data(RENDER_LIST_ALPHA, render_info);
@@ -3277,7 +3286,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
 
 		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth;
-		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, &main_rigid_cull_results);
+		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, &main_gpu_scene_cull_results);
 		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
 
 		RD::get_singleton()->draw_command_end_label();
@@ -3370,7 +3379,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
 			RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
-			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, &main_rigid_cull_results);
+			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, &main_gpu_scene_cull_results);
 			if (bDeferredRequested) {
 				RENDER_TIMESTAMP("Deferred Opaque Prepare");
 				String strFallback;
@@ -3822,8 +3831,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 	}
 
-	active_rigid_scenario = RID();
-	main_rigid_cull_results.clear();
+	active_gpu_scene_scenario = RID();
+	main_gpu_scene_cull_results.clear();
 }
 
 void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_render_data) {
@@ -4096,24 +4105,25 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 	render_list[RENDER_LIST_SECONDARY].sort_by_key_range(render_list_from, render_list_size);
 	_fill_instance_data(RENDER_LIST_SECONDARY, p_render_info ? p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW] : (int *)nullptr, render_list_from, render_list_size, false);
 
-	if (rigid_culler && active_rigid_scenario.is_valid()) {
-		RigidGPUSceneCuller::ViewCullParams shadow_params;
+	if (gpu_scene_culler && active_gpu_scene_scenario.is_valid()) {
+		GPUSceneCuller::ViewCullParams shadow_params;
 		shadow_params.cam_projection = p_projection;
 		shadow_params.cam_transform = p_transform;
 		shadow_params.lod_cam_position = p_main_cam_transform.origin;
 		shadow_params.lod_distance_multiplier = p_lod_distance_multiplier;
 		shadow_params.screen_mesh_lod_threshold = scene_data.screen_mesh_lod_threshold;
 		shadow_params.viewport_width = p_viewport_size.width;
+		shadow_params.cull_viewport_width = viewport_size.width;
 		shadow_params.visible_layers = p_light_cull_mask;
-		shadow_params.is_orthogonal = false;
+		shadow_params.is_orthogonal = p_projection.is_orthogonal();
 		shadow_params.is_shadow = true;
 		shadow_params.use_pancake = p_use_pancake;
 		shadow_params.use_dp = p_use_dp;
 		shadow_params.dp_max_range = p_zfar;
 		shadow_params.write_motion_vectors = false;
-		rigid_culler->cull_scenes(active_rigid_scenario, shadow_params, shadow_pass.rigid_cull_results);
+		gpu_scene_culler->cull_scenes(active_gpu_scene_scenario, shadow_params, shadow_pass.gpu_scene_cull_results);
 		if (p_render_info) {
-			uint32_t draw_cnt = _count_rigid_bucket_draws(shadow_pass.rigid_cull_results);
+			uint32_t draw_cnt = _count_gpu_scene_bucket_draws(shadow_pass.gpu_scene_cull_results);
 			p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_OBJECTS_IN_FRAME] += draw_cnt;
 			p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_DRAW_CALLS_IN_FRAME] += draw_cnt;
 		}
@@ -4150,16 +4160,16 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 }
 
 void RenderForwardClustered::_render_shadow_process() {
-	if (rigid_culler && !scene_state.shadow_passes.is_empty()) {
-		thread_local LocalVector<RigidGPUSceneCuller::CullViewResult *> shadow_batches;
+	if (gpu_scene_culler && !scene_state.shadow_passes.is_empty()) {
+		thread_local LocalVector<GPUSceneCuller::CullViewResult *> shadow_batches;
 		shadow_batches.clear();
 		for (uint32_t i = 0; i < scene_state.shadow_passes.size(); i++) {
-			for (uint32_t j = 0; j < scene_state.shadow_passes[i].rigid_cull_results.size(); j++) {
-				shadow_batches.push_back(&scene_state.shadow_passes[i].rigid_cull_results[j]);
+			for (uint32_t j = 0; j < scene_state.shadow_passes[i].gpu_scene_cull_results.size(); j++) {
+				shadow_batches.push_back(&scene_state.shadow_passes[i].gpu_scene_cull_results[j]);
 			}
 		}
 		if (!shadow_batches.is_empty()) {
-			_append_rigid_instance_data_batch(RENDER_LIST_SECONDARY, shadow_batches, nullptr, render_list[RENDER_LIST_SECONDARY].elements.size(), false);
+			_append_gpu_scene_instance_data_batch(RENDER_LIST_SECONDARY, shadow_batches, nullptr, render_list[RENDER_LIST_SECONDARY].elements.size(), false);
 		}
 	}
 
@@ -4182,7 +4192,7 @@ void RenderForwardClustered::_render_shadow_end() {
 	RD::get_singleton()->draw_command_begin_label("Shadow Render");
 
 	for (SceneState::ShadowPass &shadow_pass : scene_state.shadow_passes) {
-		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from, {}, false, &shadow_pass.rigid_cull_results);
+		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from, {}, false, &shadow_pass.gpu_scene_cull_results);
 		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
 	}
 
@@ -5630,6 +5640,7 @@ void RenderForwardClustered::_geometry_instance_update(RenderGeometryInstance *p
 	if (ginstance->data->dirty_dependencies) {
 		ginstance->data->dependency_tracker.update_begin();
 	}
+	ginstance->uses_vertex_skinning = false;
 
 	//add geometry for drawing
 	switch (ginstance->data->base_type) {
@@ -5756,7 +5767,16 @@ void RenderForwardClustered::_geometry_instance_update(RenderGeometryInstance *p
 		}
 	} else if (ginstance->data->base_type == RSE::INSTANCE_MESH) {
 		if (mesh_storage->skeleton_is_valid(ginstance->data->skeleton)) {
-			ginstance->transforms_uniform_set = mesh_storage->skeleton_get_3d_uniform_set(ginstance->data->skeleton, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET);
+			int bone_count = mesh_storage->skeleton_get_bone_count(ginstance->data->skeleton);
+			if (!ginstance->mesh_instance.is_valid() && mesh_storage->skeleton_is_vertex_skinning_enabled() &&
+					mesh_storage->mesh_has_bone_weights(ginstance->data->base) && bone_count > 0) {
+				ginstance->uses_vertex_skinning = true;
+				ginstance->transforms_uniform_set = RID();
+			} else if (ginstance->mesh_instance.is_valid() && mesh_storage->skeleton_is_vertex_skinning_enabled()) {
+				ginstance->transforms_uniform_set = RID();
+			} else {
+				ginstance->transforms_uniform_set = mesh_storage->skeleton_get_3d_uniform_set(ginstance->data->skeleton, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET);
+			}
 			if (ginstance->data->dirty_dependencies) {
 				mesh_storage->skeleton_update_dependency(ginstance->data->skeleton, &ginstance->data->dependency_tracker);
 			}
@@ -5953,6 +5973,8 @@ void RenderForwardClustered::_mesh_compile_pipelines_for_surface(const SurfacePi
 	pipeline_key.cull_mode = RD::POLYGON_CULL_DISABLED;
 	pipeline_key.primitive_type = mesh_storage->mesh_surface_get_primitive(p_surface.mesh_surface);
 	pipeline_key.wireframe = false;
+	pipeline_key.shader_specialization.vertex_skinning = p_surface.vertex_skinning;
+	pipeline_key.shader_specialization.vertex_skinning_8_bones = p_surface.vertex_skinning && mesh_storage->mesh_surface_uses_8_bone_weights(p_surface.mesh_surface);
 
 	// Grab the shader and surface used for most passes.
 	const uint32_t multiview_iterations = multiview_enabled ? 2 : 1;
@@ -6049,6 +6071,8 @@ void RenderForwardClustered::_mesh_compile_pipelines_for_surface(const SurfacePi
 
 	// The dedicated depth passes use a different version of the surface and the shader.
 	pipeline_key.primitive_type = mesh_storage->mesh_surface_get_primitive(p_surface.mesh_surface_shadow);
+	pipeline_key.shader_specialization.vertex_skinning = p_surface.vertex_skinning && ((mesh_storage->mesh_surface_get_format(p_surface.mesh_surface_shadow) & RSE::ARRAY_FORMAT_BONES) != 0);
+	pipeline_key.shader_specialization.vertex_skinning_8_bones = pipeline_key.shader_specialization.vertex_skinning && mesh_storage->mesh_surface_uses_8_bone_weights(p_surface.mesh_surface_shadow);
 	pipeline_key.version = SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS;
 	pipeline_key.framebuffer_format_id = _get_depth_framebuffer_format_for_pipeline(buffers_can_be_storage, RD::TextureSamples(p_global.texture_samples), false, false);
 	_mesh_compile_pipeline_for_surface(p_surface.shader_shadow, p_surface.mesh_surface_shadow, true, p_surface.instanced, p_source, pipeline_key, r_pipeline_pairs);
@@ -6096,6 +6120,7 @@ void RenderForwardClustered::_mesh_generate_all_pipelines_for_surface_cache(Geom
 	surface.shader = p_surface_cache->shader;
 	surface.shader_shadow = p_surface_cache->shader_shadow;
 	surface.instanced = p_surface_cache->owner->mesh_instance.is_valid();
+	surface.vertex_skinning = p_surface_cache->owner->uses_vertex_skinning && ((RendererRD::MeshStorage::get_singleton()->mesh_surface_get_format(p_surface_cache->surface) & RSE::ARRAY_FORMAT_BONES) != 0);
 	surface.uses_opaque = !uses_alpha_pass;
 	surface.uses_transparent = uses_alpha_pass || uses_fade;
 	surface.uses_depth = (p_surface_cache->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE | GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW)) != 0;
@@ -6357,7 +6382,9 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		surface.mesh_surface_shadow = mesh_surface_shadow;
 		surface.shader = shader;
 		surface.shader_shadow = shader_shadow;
-		surface.instanced = mesh_storage->mesh_needs_instance(p_mesh, true);
+		bool needs_instance = mesh_storage->mesh_needs_instance(p_mesh, true);
+		surface.instanced = needs_instance;
+		surface.vertex_skinning = !needs_instance && mesh_storage->skeleton_is_vertex_skinning_enabled() && ((mesh_storage->mesh_surface_get_format(mesh_surface) & RSE::ARRAY_FORMAT_BONES) != 0);
 		surface.uses_opaque = !material->shader_data->uses_alpha_pass();
 		surface.uses_transparent = material->shader_data->uses_alpha_pass();
 		surface.uses_depth = surface.uses_opaque || (surface.uses_transparent && material->shader_data->uses_depth_in_alpha_pass());
@@ -6509,8 +6536,8 @@ RenderForwardClustered::RenderForwardClustered() {
 		scene_shader.init(strDefines);
 	}
 
-	rigid_culler = memnew(RigidGPUSceneCuller);
-	rigid_culler->initialize(scene_shader.default_shader_rd);
+	gpu_scene_culler = memnew(GPUSceneCuller);
+	gpu_scene_culler->initialize(scene_shader.default_shader_rd);
 
 	/* shadow sampler */
 	{
@@ -6633,9 +6660,9 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
-	if (rigid_culler != nullptr) {
-		memdelete(rigid_culler);
-		rigid_culler = nullptr;
+	if (gpu_scene_culler != nullptr) {
+		memdelete(gpu_scene_culler);
+		gpu_scene_culler = nullptr;
 	}
 
 	if (ss_effects != nullptr) {

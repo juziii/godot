@@ -5,7 +5,7 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-struct RigidInstancePatch {
+struct GPUSceneInstancePatch {
 	vec4 xform_row0;
 	vec4 xform_row1;
 	vec4 xform_row2;
@@ -16,7 +16,7 @@ struct RigidInstancePatch {
 	uvec4 state; // x = flags, y = reset_prev, z = reserved0, w = reserved1
 };
 
-struct RigidInstanceGPU {
+struct GPUSceneInstanceGPU {
 	vec4 xform_row0;
 	vec4 xform_row1;
 	vec4 xform_row2;
@@ -38,7 +38,7 @@ layout(push_constant, std430) uniform Params {
 
 #ifdef MODE_SCATTER_PATCHES
 layout(set = 0, binding = 0, std430) restrict readonly buffer SrcPatches {
-	RigidInstancePatch patches[];
+	GPUSceneInstancePatch patches[];
 };
 #else
 layout(set = 0, binding = 0, std430) restrict readonly buffer HandleList {
@@ -47,7 +47,7 @@ layout(set = 0, binding = 0, std430) restrict readonly buffer HandleList {
 #endif
 
 layout(set = 0, binding = 1, std430) restrict buffer DstInstances {
-	RigidInstanceGPU instances[];
+	GPUSceneInstanceGPU instances[];
 };
 
 void main() {
@@ -57,7 +57,7 @@ void main() {
 	}
 
 #ifdef MODE_SCATTER_PATCHES
-	RigidInstancePatch p = patches[i];
+	GPUSceneInstancePatch p = patches[i];
 	uint h = p.meta.x;
 
 	if (p.state.y != 0u) {

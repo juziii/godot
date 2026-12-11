@@ -80,19 +80,20 @@ public:
 	virtual void begin_frame(double frame_step) = 0;
 	virtual void prepare_frame() {}
 
-	virtual RID rigid_scene_allocate() { return RID(); }
-	virtual void rigid_scene_initialize(RID p_scene) {}
-	virtual bool rigid_scene_free(RID p_rid) { return false; }
-	virtual void rigid_scene_set_scenario(RID p_scene, RID p_scenario) {}
-	virtual void rigid_scene_set_enabled(RID p_scene, bool p_enabled) {}
-	virtual void rigid_scene_set_lod_bias(RID p_scene, float p_main_error_px, float p_shadow_error_px) {}
-	virtual void rigid_scene_bind_mesh_surface(RID p_scene, int p_surface_group_id, RID p_mesh, int p_surface) {}
-	virtual void rigid_scene_create_bucket(RID p_scene, int p_bucket_id, RID p_material, bool p_mirrored, uint32_t p_layers, int p_cast_shadow, bool p_non_uniform_scale) {}
-	virtual void rigid_scene_destroy_bucket(RID p_scene, int p_bucket_id) {}
-	virtual void rigid_scene_set_bucket_material(RID p_scene, int p_bucket_id, RID p_material) {}
-	virtual void rigid_scene_set_bucket_shader_parameter(RID p_scene, int p_bucket_id, const StringName &p_param, const Variant &p_value) {}
-	virtual void rigid_scene_update_instances_packed(RID p_scene, const PackedByteArray &p_packed_patches) {}
-	virtual void rigid_scene_free_instances(RID p_scene, const PackedInt32Array &p_handles) {}
+	virtual RID gpu_scene_allocate() { return RID(); }
+	virtual void gpu_scene_initialize(RID p_scene) {}
+	virtual bool gpu_scene_free(RID p_rid) { return false; }
+	virtual void gpu_scene_set_scenario(RID p_scene, RID p_scenario) {}
+	virtual void gpu_scene_set_enabled(RID p_scene, bool p_enabled) {}
+	virtual void gpu_scene_set_lod_bias(RID p_scene, float p_main_error_px, float p_shadow_error_px) {}
+	virtual void gpu_scene_set_min_screen_radius(RID p_scene, float p_main_min_px, float p_shadow_min_px) {}
+	virtual void gpu_scene_bind_mesh_surface(RID p_scene, int p_surface_group_id, RID p_mesh, int p_surface) {}
+	virtual void gpu_scene_create_bucket(RID p_scene, int p_bucket_id, RID p_material, bool p_mirrored, uint32_t p_layers, int p_cast_shadow, bool p_non_uniform_scale) {}
+	virtual void gpu_scene_destroy_bucket(RID p_scene, int p_bucket_id) {}
+	virtual void gpu_scene_set_bucket_material(RID p_scene, int p_bucket_id, RID p_material) {}
+	virtual void gpu_scene_set_bucket_shader_parameter(RID p_scene, int p_bucket_id, const StringName &p_param, const Variant &p_value) {}
+	virtual void gpu_scene_update_instances_packed(RID p_scene, const PackedByteArray &p_packed_patches) {}
+	virtual void gpu_scene_free_instances(RID p_scene, const PackedInt32Array &p_handles) {}
 
 	virtual void blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) = 0;
 

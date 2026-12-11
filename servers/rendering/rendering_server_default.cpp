@@ -53,6 +53,17 @@ int RenderingServerDefault::changes = 0;
 
 /* FREE */
 
+void RenderingServerDefault::_gpu_scene_set_vertex_skinning_enabled(bool p_enabled) {
+	RSG::mesh_storage->skeleton_set_vertex_skinning_enabled(p_enabled);
+	if (RSG::scene) {
+		RSG::scene->refresh_vertex_skinning_instances();
+	}
+}
+
+bool RenderingServerDefault::_gpu_scene_is_vertex_skinning_enabled() const {
+	return RSG::mesh_storage->skeleton_is_vertex_skinning_enabled();
+}
+
 void RenderingServerDefault::_free(RID p_rid) {
 	if (unlikely(p_rid.is_null())) {
 		return;
@@ -60,7 +71,7 @@ void RenderingServerDefault::_free(RID p_rid) {
 	if (RSG::utilities->free(p_rid)) {
 		return;
 	}
-	if (RSG::rasterizer->rigid_scene_free(p_rid)) {
+	if (RSG::rasterizer->gpu_scene_free(p_rid)) {
 		return;
 	}
 	if (RSG::canvas->free(p_rid)) {

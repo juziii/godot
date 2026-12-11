@@ -1183,19 +1183,20 @@ public:
 
 	FUNC4S(set_boot_image_with_stretch, const Ref<Image> &, const Color &, RSE::SplashStretchMode, bool)
 
-	/* RIGID GPU SCENE API */
+	/* GPU SCENE API */
 
-	FUNCRIDSPLIT(rigid_scene)
-	FUNC2(rigid_scene_set_scenario, RID, RID)
-	FUNC2(rigid_scene_set_enabled, RID, bool)
-	FUNC3(rigid_scene_set_lod_bias, RID, float, float)
-	FUNC4(rigid_scene_bind_mesh_surface, RID, int, RID, int)
-	FUNC7(rigid_scene_create_bucket, RID, int, RID, bool, uint32_t, int, bool)
-	FUNC2(rigid_scene_destroy_bucket, RID, int)
-	FUNC3(rigid_scene_set_bucket_material, RID, int, RID)
-	FUNC4(rigid_scene_set_bucket_shader_parameter, RID, int, const StringName &, const Variant &)
-	FUNC2(rigid_scene_update_instances_packed, RID, const PackedByteArray &)
-	FUNC2(rigid_scene_free_instances, RID, const PackedInt32Array &)
+	FUNCRIDSPLIT(gpu_scene)
+	FUNC2(gpu_scene_set_scenario, RID, RID)
+	FUNC2(gpu_scene_set_enabled, RID, bool)
+	FUNC3(gpu_scene_set_lod_bias, RID, float, float)
+	FUNC3(gpu_scene_set_min_screen_radius, RID, float, float)
+	FUNC4(gpu_scene_bind_mesh_surface, RID, int, RID, int)
+	FUNC7(gpu_scene_create_bucket, RID, int, RID, bool, uint32_t, int, bool)
+	FUNC2(gpu_scene_destroy_bucket, RID, int)
+	FUNC3(gpu_scene_set_bucket_material, RID, int, RID)
+	FUNC4(gpu_scene_set_bucket_shader_parameter, RID, int, const StringName &, const Variant &)
+	FUNC2(gpu_scene_update_instances_packed, RID, const PackedByteArray &)
+	FUNC2(gpu_scene_free_instances, RID, const PackedInt32Array &)
 
 	/* STATUS INFORMATION */
 
@@ -1230,6 +1231,29 @@ public:
 	virtual RID get_test_cube() override;
 
 	/* FREE */
+
+	void _gpu_scene_set_vertex_skinning_enabled(bool p_enabled);
+	bool _gpu_scene_is_vertex_skinning_enabled() const;
+
+public:
+	virtual void gpu_scene_set_vertex_skinning_enabled(bool p_enabled) override {
+		if (Thread::get_caller_id() == server_thread) {
+			command_queue.flush_if_pending();
+			_gpu_scene_set_vertex_skinning_enabled(p_enabled);
+		} else {
+			command_queue.push(this, &RenderingServerDefault::_gpu_scene_set_vertex_skinning_enabled, p_enabled);
+		}
+	}
+
+	virtual bool gpu_scene_is_vertex_skinning_enabled() const override {
+		if (Thread::get_caller_id() == server_thread) {
+			return _gpu_scene_is_vertex_skinning_enabled();
+		} else {
+			bool ret = false;
+			const_cast<RenderingServerDefault *>(this)->command_queue.push_and_ret(const_cast<RenderingServerDefault *>(this), &RenderingServerDefault::_gpu_scene_is_vertex_skinning_enabled, &ret);
+			return ret;
+		}
+	}
 
 	virtual void free_rid(RID p_rid) override {
 		if (Thread::get_caller_id() == server_thread) {

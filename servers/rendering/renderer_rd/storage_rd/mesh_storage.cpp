@@ -197,6 +197,13 @@ MeshStorage::~MeshStorage() {
 
 	skeleton_shader.shader.version_free(skeleton_shader.version);
 
+	if (global_bone_palette_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(global_bone_palette_buffer);
+		global_bone_palette_buffer = RID();
+	}
+	global_bone_palette_uniform_set = RID();
+	global_bone_palette_compute_uniform_set = RID();
+
 	RD::get_singleton()->free_rid(default_rd_storage_buffer);
 
 	singleton = nullptr;
@@ -1029,7 +1036,21 @@ bool MeshStorage::mesh_needs_instance(RID p_mesh, bool p_has_skeleton) {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, false);
 
-	return mesh->blend_shape_count > 0 || (mesh->has_bone_weights && p_has_skeleton);
+	if (mesh->blend_shape_count > 0) {
+		return true;
+	}
+	if (!mesh->has_bone_weights || !p_has_skeleton) {
+		return false;
+	}
+	if (vertex_skinning_enabled) {
+		for (uint32_t i = 0; i < mesh->surface_count; i++) {
+			if (mesh->surfaces[i]->format & RSE::ARRAY_FLAG_USE_2D_VERTICES) {
+				return true;
+			}
+		}
+		return false;
+	}
+	return true;
 }
 
 Dependency *MeshStorage::mesh_get_dependency(RID p_mesh) const {
@@ -1063,6 +1084,12 @@ RID MeshStorage::mesh_instance_create(RID p_base) {
 
 void MeshStorage::mesh_instance_free(RID p_rid) {
 	MeshInstance *mi = mesh_instance_owner.get_or_null(p_rid);
+	if (mi->skeleton.is_valid()) {
+		Skeleton *sk = skeleton_owner.get_or_null(mi->skeleton);
+		if (sk != nullptr && sk->compute_refcount > 0) {
+			sk->compute_refcount--;
+		}
+	}
 	_mesh_instance_clear(mi);
 	mi->mesh->instances.erase(mi->I);
 	mi->I = nullptr;
@@ -1075,7 +1102,22 @@ void MeshStorage::mesh_instance_set_skeleton(RID p_mesh_instance, RID p_skeleton
 	if (mi->skeleton == p_skeleton) {
 		return;
 	}
+	if (mi->skeleton.is_valid()) {
+		Skeleton *old_sk = skeleton_owner.get_or_null(mi->skeleton);
+		if (old_sk != nullptr && old_sk->compute_refcount > 0) {
+			old_sk->compute_refcount--;
+		}
+	}
 	mi->skeleton = p_skeleton;
+	if (mi->skeleton.is_valid()) {
+		Skeleton *new_sk = skeleton_owner.get_or_null(mi->skeleton);
+		if (new_sk != nullptr) {
+			new_sk->compute_refcount++;
+			if (new_sk->use_2d || !vertex_skinning_enabled || new_sk->palette_count == 0) {
+				_skeleton_ensure_compute_buffer(new_sk);
+			}
+		}
+	}
 	mi->skeleton_version = 0;
 	mi->dirty = true;
 }
@@ -1267,10 +1309,29 @@ void MeshStorage::update_mesh_instances() {
 
 			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, mi_surface_uniform_set, SkeletonShader::UNIFORM_SET_INSTANCE);
 			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, mi->mesh->surfaces[i]->uniform_set, SkeletonShader::UNIFORM_SET_SURFACE);
-			if (sk && sk->uniform_set_mi.is_valid()) {
-				RD::get_singleton()->compute_list_bind_uniform_set(compute_list, sk->uniform_set_mi, SkeletonShader::UNIFORM_SET_SKELETON);
+			const bool use_global_palette = vertex_skinning_enabled && !array_is_2d && sk != nullptr && !sk->use_2d && sk->palette_count > 0 && global_bone_palette_buffer.is_valid();
+			uint32_t compute_bone_offset = 0;
+			if (use_global_palette) {
+				if (!global_bone_palette_compute_uniform_set.is_valid()) {
+					Vector<RD::Uniform> uniforms;
+					RD::Uniform u;
+					u.binding = 0;
+					u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+					u.append_id(global_bone_palette_buffer);
+					uniforms.push_back(u);
+					global_bone_palette_compute_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, skeleton_shader.version_shader[0], SkeletonShader::UNIFORM_SET_SKELETON);
+				}
+				RD::get_singleton()->compute_list_bind_uniform_set(compute_list, global_bone_palette_compute_uniform_set, SkeletonShader::UNIFORM_SET_SKELETON);
+				compute_bone_offset = sk->palette_offset + (sk->palette_curr_slot & 1u) * global_bone_palette_half_capacity;
 			} else {
-				RD::get_singleton()->compute_list_bind_uniform_set(compute_list, skeleton_shader.default_skeleton_uniform_set, SkeletonShader::UNIFORM_SET_SKELETON);
+				if (sk && !sk->buffer.is_valid() && sk->size > 0) {
+					_skeleton_ensure_compute_buffer(sk);
+				}
+				if (sk && sk->uniform_set_mi.is_valid()) {
+					RD::get_singleton()->compute_list_bind_uniform_set(compute_list, sk->uniform_set_mi, SkeletonShader::UNIFORM_SET_SKELETON);
+				} else {
+					RD::get_singleton()->compute_list_bind_uniform_set(compute_list, skeleton_shader.default_skeleton_uniform_set, SkeletonShader::UNIFORM_SET_SKELETON);
+				}
 			}
 
 			SkeletonShader::PushConstant push_constant;
@@ -1308,7 +1369,7 @@ void MeshStorage::update_mesh_instances() {
 
 			push_constant.blend_shape_count = mi->mesh->blend_shape_count;
 			push_constant.normalized_blend_shapes = mi->mesh->blend_shape_mode == RSE::BLEND_SHAPE_MODE_NORMALIZED;
-			push_constant.pad1 = 0;
+			push_constant.bone_offset = compute_bone_offset;
 
 			RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SkeletonShader::PushConstant));
 
@@ -1338,6 +1399,8 @@ RD::VertexFormatID MeshStorage::_mesh_surface_generate_vertex_format(uint64_t p_
 	uint32_t normal_tangent_stride = 0;
 	uint32_t attribute_stride = 0;
 	uint32_t skin_stride = 0;
+	const bool use_8_bones = (p_surface_format & RSE::ARRAY_FLAG_USE_8_BONE_WEIGHTS) != 0;
+	const bool has_prev_tangent = p_input_motion_vectors && (p_input_mask & (1ULL << RSE::ARRAY_TANGENT));
 
 	r_position_stride = 0;
 
@@ -1461,13 +1524,13 @@ RD::VertexFormatID MeshStorage::_mesh_surface_generate_vertex_format(uint64_t p_
 					vd.offset = skin_stride;
 
 					vd.format = RD::DATA_FORMAT_R16G16B16A16_UINT;
-					skin_stride += sizeof(int16_t) * 4;
+					skin_stride += sizeof(uint16_t) * (use_8_bones ? 8 : 4);
 				} break;
 				case RSE::ARRAY_WEIGHTS: {
 					vd.offset = skin_stride;
 
 					vd.format = RD::DATA_FORMAT_R16G16B16A16_UNORM;
-					skin_stride += sizeof(int16_t) * 4;
+					skin_stride += sizeof(uint16_t) * (use_8_bones ? 8 : 4);
 				} break;
 			}
 
@@ -1503,6 +1566,42 @@ RD::VertexFormatID MeshStorage::_mesh_surface_generate_vertex_format(uint64_t p_
 		}
 	}
 
+	if (!has_prev_tangent && (p_input_mask & (1ULL << ATTRIBUTE_LOCATION_BONES2))) {
+		RD::VertexAttribute vd;
+		vd.location = ATTRIBUTE_LOCATION_BONES2;
+		if ((p_surface_format & RSE::ARRAY_FORMAT_BONES) && use_8_bones) {
+			vd.offset = sizeof(uint16_t) * 4;
+			vd.format = RD::DATA_FORMAT_R16G16B16A16_UINT;
+			vd.stride = 1;
+		} else {
+			vd.offset = 0;
+			vd.format = RD::DATA_FORMAT_R32G32B32A32_UINT;
+			vd.stride = 0;
+		}
+		if (p_point_size_emulated) {
+			vd.frequency = RD::VERTEX_FREQUENCY_INSTANCE;
+		}
+		attributes.push_back(vd);
+	}
+
+	if (p_input_mask & (1ULL << ATTRIBUTE_LOCATION_WEIGHTS2)) {
+		RD::VertexAttribute vd;
+		vd.location = ATTRIBUTE_LOCATION_WEIGHTS2;
+		if ((p_surface_format & RSE::ARRAY_FORMAT_WEIGHTS) && use_8_bones) {
+			vd.offset = sizeof(uint16_t) * 12;
+			vd.format = RD::DATA_FORMAT_R16G16B16A16_UNORM;
+			vd.stride = 1;
+		} else {
+			vd.offset = 0;
+			vd.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+			vd.stride = 0;
+		}
+		if (p_point_size_emulated) {
+			vd.frequency = RD::VERTEX_FREQUENCY_INSTANCE;
+		}
+		attributes.push_back(vd);
+	}
+
 	// Update final stride.
 	for (int i = 0; i < attributes.size(); i++) {
 		if (attributes[i].stride == 0) {
@@ -1513,7 +1612,7 @@ RD::VertexFormatID MeshStorage::_mesh_surface_generate_vertex_format(uint64_t p_
 		int loc = attributes[i].location;
 		if (loc == RSE::ARRAY_VERTEX || loc == ATTRIBUTE_LOCATION_PREV_VERTEX) {
 			attributes.write[i].stride = r_position_stride;
-		} else if ((loc < RSE::ARRAY_COLOR) || ((loc >= ATTRIBUTE_LOCATION_PREV_NORMAL) && (loc <= ATTRIBUTE_LOCATION_PREV_TANGENT))) {
+		} else if ((loc < RSE::ARRAY_COLOR) || loc == ATTRIBUTE_LOCATION_PREV_NORMAL || (has_prev_tangent && loc == ATTRIBUTE_LOCATION_PREV_TANGENT)) {
 			attributes.write[i].stride = normal_tangent_stride;
 		} else if (loc < RSE::ARRAY_BONES) {
 			attributes.write[i].stride = attribute_stride;
@@ -1585,6 +1684,19 @@ void MeshStorage::_mesh_surface_generate_version_for_input_mask(Mesh::Surface::V
 				offsets.push_back(offset);
 			}
 		}
+	}
+
+	const bool use_8_bones = (s->format & RSE::ARRAY_FLAG_USE_8_BONE_WEIGHTS) != 0;
+	const bool has_prev_tangent = p_input_motion_vectors && (p_input_mask & (1ULL << RSE::ARRAY_TANGENT));
+	if (!has_prev_tangent && (p_input_mask & (1ULL << ATTRIBUTE_LOCATION_BONES2))) {
+		RID buf2 = ((s->format & RSE::ARRAY_FORMAT_BONES) && use_8_bones) ? s->skin_buffer : mesh_default_rd_buffers[DEFAULT_RD_BUFFER_BONES];
+		buffers.push_back(buf2);
+		offsets.push_back(0);
+	}
+	if (p_input_mask & (1ULL << ATTRIBUTE_LOCATION_WEIGHTS2)) {
+		RID buf2 = ((s->format & RSE::ARRAY_FORMAT_WEIGHTS) && use_8_bones) ? s->skin_buffer : mesh_default_rd_buffers[DEFAULT_RD_BUFFER_WEIGHTS];
+		buffers.push_back(buf2);
+		offsets.push_back(0);
 	}
 
 	v.input_mask = p_input_mask;
@@ -2476,6 +2588,129 @@ void MeshStorage::_skeleton_make_dirty(Skeleton *skeleton) {
 	}
 }
 
+void MeshStorage::_ensure_global_bone_palette(uint32_t p_needed_half_bones) {
+	if (p_needed_half_bones <= global_bone_palette_half_capacity) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	uint32_t new_half = MAX(8192u, global_bone_palette_half_capacity);
+	while (new_half < p_needed_half_bones) {
+		new_half *= 2u;
+	}
+	uint32_t new_bytes = new_half * 2u * 12u * sizeof(float);
+	RID new_buf = rd->storage_buffer_create(new_bytes);
+	if (global_bone_palette_buffer.is_valid()) {
+		if (global_bone_palette_used > 0) {
+			uint32_t copy_bytes = global_bone_palette_used * 12u * sizeof(float);
+			rd->buffer_copy(global_bone_palette_buffer, new_buf, 0, 0, copy_bytes);
+			rd->buffer_copy(global_bone_palette_buffer, new_buf, global_bone_palette_half_capacity * 12u * sizeof(float), new_half * 12u * sizeof(float), copy_bytes);
+		}
+		rd->free_rid(global_bone_palette_buffer);
+	}
+	global_bone_palette_buffer = new_buf;
+	global_bone_palette_half_capacity = new_half;
+	global_bone_palette_uniform_set = RID();
+	global_bone_palette_compute_uniform_set = RID();
+}
+
+uint32_t MeshStorage::_skeleton_alloc_palette_span(uint32_t p_bones) {
+	for (uint32_t i = 0; i < global_bone_palette_free_list.size(); i++) {
+		BonePaletteSpan &span = global_bone_palette_free_list[i];
+		if (span.count >= p_bones) {
+			uint32_t ofs = span.offset;
+			if (span.count == p_bones) {
+				global_bone_palette_free_list.remove_at(i);
+			} else {
+				span.offset += p_bones;
+				span.count -= p_bones;
+			}
+			_ensure_global_bone_palette(ofs + p_bones);
+			return ofs;
+		}
+	}
+	uint32_t ofs = global_bone_palette_used;
+	_ensure_global_bone_palette(ofs + p_bones);
+	global_bone_palette_used = ofs + p_bones;
+	return ofs;
+}
+
+void MeshStorage::_skeleton_free_palette_span(uint32_t p_offset, uint32_t p_count) {
+	if (p_count == 0) {
+		return;
+	}
+	uint32_t insert_idx = 0;
+	while (insert_idx < global_bone_palette_free_list.size() && global_bone_palette_free_list[insert_idx].offset < p_offset) {
+		insert_idx++;
+	}
+	global_bone_palette_free_list.insert(insert_idx, BonePaletteSpan{ p_offset, p_count });
+	// Coalesce right neighbor
+	if (insert_idx + 1 < global_bone_palette_free_list.size()) {
+		BonePaletteSpan &curr = global_bone_palette_free_list[insert_idx];
+		BonePaletteSpan &next = global_bone_palette_free_list[insert_idx + 1];
+		if (curr.offset + curr.count == next.offset) {
+			curr.count += next.count;
+			global_bone_palette_free_list.remove_at(insert_idx + 1);
+		}
+	}
+	// Coalesce left neighbor
+	if (insert_idx > 0) {
+		BonePaletteSpan &prev = global_bone_palette_free_list[insert_idx - 1];
+		BonePaletteSpan &curr = global_bone_palette_free_list[insert_idx];
+		if (prev.offset + prev.count == curr.offset) {
+			prev.count += curr.count;
+			global_bone_palette_free_list.remove_at(insert_idx);
+		}
+	}
+	// Shrink high-water mark if trailing span reaches top
+	if (!global_bone_palette_free_list.is_empty()) {
+		BonePaletteSpan &tail = global_bone_palette_free_list[global_bone_palette_free_list.size() - 1];
+		if (tail.offset + tail.count == global_bone_palette_used) {
+			global_bone_palette_used = tail.offset;
+			global_bone_palette_free_list.remove_at(global_bone_palette_free_list.size() - 1);
+		}
+	}
+}
+
+void MeshStorage::_skeleton_ensure_compute_buffer(Skeleton *p_skeleton) {
+	if (p_skeleton == nullptr || p_skeleton->size <= 0 || p_skeleton->buffer.is_valid()) {
+		return;
+	}
+	p_skeleton->buffer = RD::get_singleton()->storage_buffer_create(p_skeleton->data.size() * sizeof(float));
+	RD::get_singleton()->buffer_update(p_skeleton->buffer, 0, p_skeleton->data.size() * sizeof(float), p_skeleton->data.ptr());
+	p_skeleton->uniform_set_3d = RID();
+	Vector<RD::Uniform> uniforms;
+	RD::Uniform u;
+	u.binding = 0;
+	u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+	u.append_id(p_skeleton->buffer);
+	uniforms.push_back(u);
+	p_skeleton->uniform_set_mi = RD::get_singleton()->uniform_set_create(uniforms, skeleton_shader.version_shader[0], SkeletonShader::UNIFORM_SET_SKELETON);
+}
+
+void MeshStorage::skeleton_set_vertex_skinning_enabled(bool p_enabled) {
+	if (vertex_skinning_enabled == p_enabled) {
+		return;
+	}
+	vertex_skinning_enabled = p_enabled;
+	LocalVector<RID> sk_rids = skeleton_owner.get_owned_list();
+	for (const RID &sk_rid : sk_rids) {
+		Skeleton *sk = skeleton_owner.get_or_null(sk_rid);
+		if (sk == nullptr || sk->use_2d || sk->size <= 0) {
+			continue;
+		}
+		if (p_enabled) {
+			if (sk->palette_count == 0) {
+				sk->palette_count = uint32_t(sk->size);
+				sk->palette_offset = _skeleton_alloc_palette_span(sk->palette_count);
+			}
+			sk->palette_initialized = false;
+		} else {
+			_skeleton_ensure_compute_buffer(sk);
+		}
+		_skeleton_make_dirty(sk);
+	}
+}
+
 void MeshStorage::skeleton_allocate_data(RID p_skeleton, int p_bones, bool p_2d_skeleton) {
 	Skeleton *skeleton = skeleton_owner.get_or_null(p_skeleton);
 	ERR_FAIL_NULL(skeleton);
@@ -2484,6 +2719,15 @@ void MeshStorage::skeleton_allocate_data(RID p_skeleton, int p_bones, bool p_2d_
 	if (skeleton->size == p_bones && skeleton->use_2d == p_2d_skeleton) {
 		return;
 	}
+
+	if (skeleton->palette_count > 0) {
+		_skeleton_free_palette_span(skeleton->palette_offset, skeleton->palette_count);
+		skeleton->palette_offset = 0;
+		skeleton->palette_count = 0;
+	}
+	skeleton->palette_curr_slot = 0;
+	skeleton->palette_last_update_frame = 0;
+	skeleton->palette_initialized = false;
 
 	skeleton->size = p_bones;
 	skeleton->use_2d = p_2d_skeleton;
@@ -2498,22 +2742,18 @@ void MeshStorage::skeleton_allocate_data(RID p_skeleton, int p_bones, bool p_2d_
 
 	if (skeleton->size) {
 		skeleton->data.resize(skeleton->size * (skeleton->use_2d ? 8 : 12));
-		skeleton->buffer = RD::get_singleton()->storage_buffer_create(skeleton->data.size() * sizeof(float));
 		memset(skeleton->data.ptr(), 0, skeleton->data.size() * sizeof(float));
 
-		_skeleton_make_dirty(skeleton);
-
-		{
-			Vector<RD::Uniform> uniforms;
-			{
-				RD::Uniform u;
-				u.binding = 0;
-				u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-				u.append_id(skeleton->buffer);
-				uniforms.push_back(u);
-			}
-			skeleton->uniform_set_mi = RD::get_singleton()->uniform_set_create(uniforms, skeleton_shader.version_shader[0], SkeletonShader::UNIFORM_SET_SKELETON);
+		if (vertex_skinning_enabled && !skeleton->use_2d) {
+			skeleton->palette_count = uint32_t(skeleton->size);
+			skeleton->palette_offset = _skeleton_alloc_palette_span(skeleton->palette_count);
 		}
+
+		if (skeleton->use_2d || !vertex_skinning_enabled || skeleton->palette_count == 0) {
+			_skeleton_ensure_compute_buffer(skeleton);
+		}
+
+		_skeleton_make_dirty(skeleton);
 	}
 
 	skeleton->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_SKELETON_DATA);
@@ -2668,15 +2908,52 @@ void MeshStorage::skeleton_set_base_transform_2d(RID p_skeleton, const Transform
 
 void MeshStorage::_update_dirty_skeletons() {
 	skin_buffer_stats.upload_passes.increment();
+	uint64_t cur_frame = RSG::rasterizer ? RSG::rasterizer->get_frame_number() : 0;
+
+	struct PaletteUploadSpan {
+		uint32_t base_bone_offset = 0;
+		uint32_t bone_count = 0;
+		uint8_t slot = 0;
+		const float *src = nullptr;
+	};
+	thread_local LocalVector<PaletteUploadSpan> palette_uploads;
+	thread_local LocalVector<float> merged_staging;
+	palette_uploads.clear();
+
 	while (skeleton_dirty_list) {
 		Skeleton *skeleton = skeleton_dirty_list;
 		skin_buffer_stats.dirty_skeletons.increment();
 
 		if (skeleton->size) {
-			GodotProfileZone("Animation.SkinBufferUpload");
-			skin_buffer_stats.upload_calls.increment();
-			skin_buffer_stats.upload_bytes.add(uint64_t(skeleton->data.size()) * sizeof(float));
-			RD::get_singleton()->buffer_update(skeleton->buffer, 0, skeleton->data.size() * sizeof(float), skeleton->data.ptr());
+			if (vertex_skinning_enabled && !skeleton->use_2d) {
+				if (skeleton->palette_count == 0) {
+					skeleton->palette_count = uint32_t(skeleton->size);
+					skeleton->palette_offset = _skeleton_alloc_palette_span(skeleton->palette_count);
+				}
+				if (skeleton->palette_count > 0 && global_bone_palette_buffer.is_valid()) {
+					uint32_t per_slot = uint32_t(skeleton->size);
+					if (!skeleton->palette_initialized) {
+						skeleton->palette_curr_slot = 0;
+						skeleton->palette_initialized = true;
+						skeleton->palette_last_update_frame = cur_frame;
+						palette_uploads.push_back({ skeleton->palette_offset, per_slot, 0, skeleton->data.ptr() });
+						palette_uploads.push_back({ skeleton->palette_offset, per_slot, 1, skeleton->data.ptr() });
+					} else {
+						if (skeleton->palette_last_update_frame != cur_frame) {
+							skeleton->palette_curr_slot ^= 1u;
+							skeleton->palette_last_update_frame = cur_frame;
+						}
+						palette_uploads.push_back({ skeleton->palette_offset, per_slot, uint8_t(skeleton->palette_curr_slot & 1u), skeleton->data.ptr() });
+					}
+				}
+			}
+
+			if (skeleton->buffer.is_valid() && (skeleton->use_2d || !vertex_skinning_enabled || skeleton->palette_count == 0)) {
+				GodotProfileZone("Animation.SkinBufferUpload");
+				skin_buffer_stats.upload_calls.increment();
+				skin_buffer_stats.upload_bytes.add(uint64_t(skeleton->data.size()) * sizeof(float));
+				RD::get_singleton()->buffer_update(skeleton->buffer, 0, skeleton->data.size() * sizeof(float), skeleton->data.ptr());
+			}
 		}
 
 		skeleton_dirty_list = skeleton->dirty_list;
@@ -2690,6 +2967,52 @@ void MeshStorage::_update_dirty_skeletons() {
 	}
 
 	skeleton_dirty_list = nullptr;
+
+	if (!palette_uploads.is_empty() && global_bone_palette_buffer.is_valid()) {
+		GodotProfileZone("Animation.GlobalBonePaletteUpload");
+		const uint32_t half_cap = global_bone_palette_half_capacity;
+		for (uint32_t k = 0; k < palette_uploads.size(); k++) {
+			if (palette_uploads[k].slot != 0) {
+				palette_uploads[k].base_bone_offset += half_cap;
+			}
+		}
+		struct SortCmp {
+			_FORCE_INLINE_ bool operator()(const PaletteUploadSpan &a, const PaletteUploadSpan &b) const {
+				return a.base_bone_offset < b.base_bone_offset;
+			}
+		};
+		palette_uploads.sort_custom<SortCmp>();
+
+		uint32_t i = 0;
+		while (i < palette_uploads.size()) {
+			uint32_t run_start_bone = palette_uploads[i].base_bone_offset;
+			uint32_t run_end_bone = run_start_bone + palette_uploads[i].bone_count;
+			uint32_t j = i + 1;
+			while (j < palette_uploads.size() && palette_uploads[j].base_bone_offset == run_end_bone) {
+				run_end_bone += palette_uploads[j].bone_count;
+				j++;
+			}
+			uint32_t total_floats = (run_end_bone - run_start_bone) * 12u;
+			uint32_t byte_offset = run_start_bone * 12u * sizeof(float);
+			uint32_t byte_size = total_floats * sizeof(float);
+			skin_buffer_stats.upload_calls.increment();
+			skin_buffer_stats.upload_bytes.add(byte_size);
+
+			if (j == i + 1) {
+				RD::get_singleton()->buffer_update(global_bone_palette_buffer, byte_offset, byte_size, palette_uploads[i].src);
+			} else {
+				merged_staging.resize(total_floats);
+				float *dst = merged_staging.ptr();
+				for (uint32_t k = i; k < j; k++) {
+					uint32_t floats = palette_uploads[k].bone_count * 12u;
+					memcpy(dst, palette_uploads[k].src, floats * sizeof(float));
+					dst += floats;
+				}
+				RD::get_singleton()->buffer_update(global_bone_palette_buffer, byte_offset, byte_size, merged_staging.ptr());
+			}
+			i = j;
+		}
+	}
 }
 
 void MeshStorage::skeleton_update_dependency(RID p_skeleton, DependencyTracker *p_instance) {

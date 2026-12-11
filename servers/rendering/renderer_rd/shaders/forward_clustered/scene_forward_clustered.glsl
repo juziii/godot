@@ -64,13 +64,8 @@ layout(location = 8) in vec4 custom2_attrib;
 layout(location = 9) in vec4 custom3_attrib;
 #endif
 
-#if defined(BONES_USED) || defined(USE_PARTICLE_TRAILS)
 layout(location = 10) in uvec4 bone_attrib;
-#endif
-
-#if defined(WEIGHTS_USED) || defined(USE_PARTICLE_TRAILS)
 layout(location = 11) in vec4 weight_attrib;
-#endif
 
 #ifdef MOTION_VECTORS
 layout(location = 12) in vec4 previous_vertex_attrib;
@@ -80,6 +75,9 @@ layout(location = 13) in vec4 previous_normal_attrib;
 #endif
 
 #endif // MOTION_VECTORS
+
+layout(location = 14) in uvec4 bone2_attrib;
+layout(location = 15) in vec4 weight2_attrib;
 
 void axis_angle_to_tbn(vec3 axis, float angle, out vec3 tangent, out vec3 binormal, out vec3 normal) {
 	float c = cos(angle);
@@ -783,6 +781,77 @@ void _unpack_vertex_attributes(vec4 p_vertex_in, vec3 p_compressed_aabb_position
 #endif
 }
 
+void _apply_vertex_skinning(uint p_bone_base,
+#ifdef NORMAL_USED
+		inout vec3 r_normal,
+#endif
+#if defined(NORMAL_USED) || defined(TANGENT_USED)
+		inout vec3 r_tangent,
+		inout vec3 r_binormal,
+#endif
+		inout vec3 r_vertex) {
+	mat4 m = mat4(0.0);
+	float total_weight = weight_attrib.x + weight_attrib.y + weight_attrib.z + weight_attrib.w;
+	if (weight_attrib.x > 0.0) {
+		uint base = (p_bone_base + bone_attrib.x) * 3u;
+		m += mat4(transforms.data[base + 0u], transforms.data[base + 1u], transforms.data[base + 2u], vec4(0.0, 0.0, 0.0, 1.0)) * weight_attrib.x;
+	}
+	if (weight_attrib.y > 0.0) {
+		uint base = (p_bone_base + bone_attrib.y) * 3u;
+		m += mat4(transforms.data[base + 0u], transforms.data[base + 1u], transforms.data[base + 2u], vec4(0.0, 0.0, 0.0, 1.0)) * weight_attrib.y;
+	}
+	if (weight_attrib.z > 0.0) {
+		uint base = (p_bone_base + bone_attrib.z) * 3u;
+		m += mat4(transforms.data[base + 0u], transforms.data[base + 1u], transforms.data[base + 2u], vec4(0.0, 0.0, 0.0, 1.0)) * weight_attrib.z;
+	}
+	if (weight_attrib.w > 0.0) {
+		uint base = (p_bone_base + bone_attrib.w) * 3u;
+		m += mat4(transforms.data[base + 0u], transforms.data[base + 1u], transforms.data[base + 2u], vec4(0.0, 0.0, 0.0, 1.0)) * weight_attrib.w;
+	}
+	if (sc_vertex_skinning_8_bones()) {
+		total_weight += weight2_attrib.x + weight2_attrib.y + weight2_attrib.z + weight2_attrib.w;
+		if (weight2_attrib.x > 0.0) {
+			uint base = (p_bone_base + bone2_attrib.x) * 3u;
+			m += mat4(transforms.data[base + 0u], transforms.data[base + 1u], transforms.data[base + 2u], vec4(0.0, 0.0, 0.0, 1.0)) * weight2_attrib.x;
+		}
+		if (weight2_attrib.y > 0.0) {
+			uint base = (p_bone_base + bone2_attrib.y) * 3u;
+			m += mat4(transforms.data[base + 0u], transforms.data[base + 1u], transforms.data[base + 2u], vec4(0.0, 0.0, 0.0, 1.0)) * weight2_attrib.y;
+		}
+		if (weight2_attrib.z > 0.0) {
+			uint base = (p_bone_base + bone2_attrib.z) * 3u;
+			m += mat4(transforms.data[base + 0u], transforms.data[base + 1u], transforms.data[base + 2u], vec4(0.0, 0.0, 0.0, 1.0)) * weight2_attrib.z;
+		}
+		if (weight2_attrib.w > 0.0) {
+			uint base = (p_bone_base + bone2_attrib.w) * 3u;
+			m += mat4(transforms.data[base + 0u], transforms.data[base + 1u], transforms.data[base + 2u], vec4(0.0, 0.0, 0.0, 1.0)) * weight2_attrib.w;
+		}
+	}
+	if (total_weight <= 1e-6) {
+		return;
+	}
+	r_vertex = (vec4(r_vertex, 1.0) * m).xyz;
+#ifdef NORMAL_USED
+	vec3 skinned_normal = (vec4(r_normal, 0.0) * m).xyz;
+	float norm_len = length(skinned_normal);
+	if (norm_len > 1e-6) {
+		r_normal = skinned_normal / norm_len;
+	}
+#endif
+#if defined(NORMAL_USED) || defined(TANGENT_USED)
+	vec3 skinned_tangent = (vec4(r_tangent, 0.0) * m).xyz;
+	float tan_len = length(skinned_tangent);
+	if (tan_len > 1e-6) {
+		r_tangent = skinned_tangent / tan_len;
+	}
+	vec3 skinned_binormal = (vec4(r_binormal, 0.0) * m).xyz;
+	float bin_len = length(skinned_binormal);
+	if (bin_len > 1e-6) {
+		r_binormal = skinned_binormal / bin_len;
+	}
+#endif
+}
+
 void main() {
 	uint instance_index = draw_call.instance_index;
 	if (!sc_multimesh()) {
@@ -790,6 +859,12 @@ void main() {
 	}
 
 	instance_index_interp = instance_index;
+
+	uint packed_skin = sc_vertex_skinning() ? floatBitsToUint(instances.data[instance_index].compressed_aabb_position_pad.w) : 0u;
+	uint skin_half_cap = sc_vertex_skinning() ? (transforms.data.length() / 6u) : 0u;
+	uint skin_base_bone = packed_skin & 0xFFFFFFu;
+	uint curr_bone_base = skin_base_bone + (((packed_skin >> 24) & 1u) * skin_half_cap);
+	uint prev_bone_base = skin_base_bone + (((packed_skin >> 25) & 1u) * skin_half_cap);
 
 #ifdef MOTION_VECTORS
 	// Previous vertex.
@@ -816,6 +891,19 @@ void main() {
 			prev_binormal,
 #endif
 			prev_vertex);
+
+	if (sc_vertex_skinning()) {
+		_apply_vertex_skinning(
+				prev_bone_base,
+#ifdef NORMAL_USED
+				prev_normal,
+#endif
+#if defined(NORMAL_USED) || defined(TANGENT_USED)
+				prev_tangent,
+				prev_binormal,
+#endif
+				prev_vertex);
+	}
 
 	global_time = scene_data_block.prev_data.time;
 	vertex_shader(prev_vertex,
@@ -858,6 +946,19 @@ void main() {
 			binormal,
 #endif
 			vertex);
+
+	if (sc_vertex_skinning()) {
+		_apply_vertex_skinning(
+				curr_bone_base,
+#ifdef NORMAL_USED
+				normal,
+#endif
+#if defined(NORMAL_USED) || defined(TANGENT_USED)
+				tangent,
+				binormal,
+#endif
+				vertex);
+	}
 
 	// Current vertex.
 	global_time = scene_data_block.data.time;

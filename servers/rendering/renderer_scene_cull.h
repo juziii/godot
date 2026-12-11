@@ -383,6 +383,7 @@ public:
 	static void _instance_unpair(Instance *p_A, Instance *p_B);
 
 	void _instance_update_mesh_instance(Instance *p_instance) const;
+	virtual void refresh_vertex_skinning_instances() override;
 
 	virtual RID scenario_allocate();
 	virtual void scenario_initialize(RID p_rid);

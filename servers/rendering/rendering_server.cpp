@@ -2525,19 +2525,22 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("skeleton_bone_get_transform_2d", "skeleton", "bone"), &RenderingServer::skeleton_bone_get_transform_2d);
 	ClassDB::bind_method(D_METHOD("skeleton_set_base_transform_2d", "skeleton", "base_transform"), &RenderingServer::skeleton_set_base_transform_2d);
 
-	/* RIGID GPU SCENE API */
+	/* GPU SCENE API */
 
-	ClassDB::bind_method(D_METHOD("rigid_scene_create"), &RenderingServer::rigid_scene_create);
-	ClassDB::bind_method(D_METHOD("rigid_scene_set_scenario", "scene", "scenario"), &RenderingServer::rigid_scene_set_scenario);
-	ClassDB::bind_method(D_METHOD("rigid_scene_set_enabled", "scene", "enabled"), &RenderingServer::rigid_scene_set_enabled);
-	ClassDB::bind_method(D_METHOD("rigid_scene_set_lod_bias", "scene", "main_error_px", "shadow_error_px"), &RenderingServer::rigid_scene_set_lod_bias);
-	ClassDB::bind_method(D_METHOD("rigid_scene_bind_mesh_surface", "scene", "surface_group_id", "mesh", "surface"), &RenderingServer::rigid_scene_bind_mesh_surface);
-	ClassDB::bind_method(D_METHOD("rigid_scene_create_bucket", "scene", "bucket_id", "material", "mirrored", "layers", "cast_shadow", "non_uniform_scale"), &RenderingServer::rigid_scene_create_bucket);
-	ClassDB::bind_method(D_METHOD("rigid_scene_destroy_bucket", "scene", "bucket_id"), &RenderingServer::rigid_scene_destroy_bucket);
-	ClassDB::bind_method(D_METHOD("rigid_scene_set_bucket_material", "scene", "bucket_id", "material"), &RenderingServer::rigid_scene_set_bucket_material);
-	ClassDB::bind_method(D_METHOD("rigid_scene_set_bucket_shader_parameter", "scene", "bucket_id", "param", "value"), &RenderingServer::rigid_scene_set_bucket_shader_parameter);
-	ClassDB::bind_method(D_METHOD("rigid_scene_update_instances_packed", "scene", "packed_patches"), &RenderingServer::rigid_scene_update_instances_packed);
-	ClassDB::bind_method(D_METHOD("rigid_scene_free_instances", "scene", "handles"), &RenderingServer::rigid_scene_free_instances);
+	ClassDB::bind_method(D_METHOD("gpu_scene_create"), &RenderingServer::gpu_scene_create);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_scenario", "scene", "scenario"), &RenderingServer::gpu_scene_set_scenario);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_enabled", "scene", "enabled"), &RenderingServer::gpu_scene_set_enabled);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_lod_bias", "scene", "main_error_px", "shadow_error_px"), &RenderingServer::gpu_scene_set_lod_bias);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_min_screen_radius", "scene", "main_min_px", "shadow_min_px"), &RenderingServer::gpu_scene_set_min_screen_radius);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_vertex_skinning_enabled", "enabled"), &RenderingServer::gpu_scene_set_vertex_skinning_enabled);
+	ClassDB::bind_method(D_METHOD("gpu_scene_is_vertex_skinning_enabled"), &RenderingServer::gpu_scene_is_vertex_skinning_enabled);
+	ClassDB::bind_method(D_METHOD("gpu_scene_bind_mesh_surface", "scene", "surface_group_id", "mesh", "surface"), &RenderingServer::gpu_scene_bind_mesh_surface);
+	ClassDB::bind_method(D_METHOD("gpu_scene_create_bucket", "scene", "bucket_id", "material", "mirrored", "layers", "cast_shadow", "non_uniform_scale"), &RenderingServer::gpu_scene_create_bucket);
+	ClassDB::bind_method(D_METHOD("gpu_scene_destroy_bucket", "scene", "bucket_id"), &RenderingServer::gpu_scene_destroy_bucket);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_bucket_material", "scene", "bucket_id", "material"), &RenderingServer::gpu_scene_set_bucket_material);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_bucket_shader_parameter", "scene", "bucket_id", "param", "value"), &RenderingServer::gpu_scene_set_bucket_shader_parameter);
+	ClassDB::bind_method(D_METHOD("gpu_scene_update_instances_packed", "scene", "packed_patches"), &RenderingServer::gpu_scene_update_instances_packed);
+	ClassDB::bind_method(D_METHOD("gpu_scene_free_instances", "scene", "handles"), &RenderingServer::gpu_scene_free_instances);
 
 	/* Light API */
 

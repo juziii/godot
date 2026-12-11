@@ -188,6 +188,14 @@ bool sc_multimesh_non_uniform_normal() {
 	return ((sc_packed_1() >> 15) & 1U) != 0;
 }
 
+bool sc_vertex_skinning() {
+	return ((sc_packed_1() >> 16) & 1U) != 0;
+}
+
+bool sc_vertex_skinning_8_bones() {
+	return ((sc_packed_1() >> 17) & 1U) != 0;
+}
+
 float sc_luminance_multiplier() {
 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
 	return 1.0;

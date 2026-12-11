@@ -231,6 +231,9 @@ public:
 
 	virtual void skeleton_update_dependency(RID p_base, DependencyTracker *p_instance) = 0;
 
+	virtual void skeleton_set_vertex_skinning_enabled(bool p_enabled) {}
+	virtual bool skeleton_is_vertex_skinning_enabled() const { return false; }
+
 	/* INTERPOLATION */
 
 	struct InterpolationData {

@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  rigid_gpu_scene_storage.h                                             */
+/*  gpu_scene_storage.h                                             */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -34,14 +34,14 @@
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
 #include "servers/rendering/instance_uniforms.h"
-#include "servers/rendering/renderer_rd/shaders/forward_clustered/rigid_scene_scatter.glsl.gen.h"
-#include "servers/rendering/renderer_rd/shaders/forward_clustered/rigid_scene_unpack_surface.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/gpu_scene_scatter.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/gpu_scene_unpack_surface.glsl.gen.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_enums.h"
 
 namespace RendererRD {
 
-class RigidGPUSceneStorage {
+class GPUSceneStorage {
 public:
 	enum InstanceFlags : uint32_t {
 		INSTANCE_FLAG_VISIBLE = 1u << 0,
@@ -64,11 +64,12 @@ public:
 		uint32_t chunk_count = 0;
 		uint32_t valid = 0;
 		uint32_t pad0 = 0;
-		float local_bounds[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		float local_center[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		float local_extent[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 	};
-	static_assert(sizeof(SurfaceGroupGPU) == 32);
+	static_assert(sizeof(SurfaceGroupGPU) == 48);
 
-	struct RigidInstancePatch {
+	struct GPUSceneInstancePatch {
 		float xform_row0[4];
 		float xform_row1[4];
 		float xform_row2[4];
@@ -78,9 +79,9 @@ public:
 		uint32_t meta[4];  // handle, surface_group_id, bucket_id, layer_mask
 		uint32_t state[4]; // flags, reset_prev, reserved0, reserved1
 	};
-	static_assert(sizeof(RigidInstancePatch) == 128);
+	static_assert(sizeof(GPUSceneInstancePatch) == 128);
 
-	struct RigidInstanceGPU {
+	struct GPUSceneInstanceGPU {
 		float xform_row0[4];
 		float xform_row1[4];
 		float xform_row2[4];
@@ -92,7 +93,7 @@ public:
 		float world_sphere[4];
 		uint32_t ids[4]; // surface_group_id, bucket_id, layer_mask, flags
 	};
-	static_assert(sizeof(RigidInstanceGPU) == 160);
+	static_assert(sizeof(GPUSceneInstanceGPU) == 160);
 
 	struct InstanceTrack {
 		int32_t bucket_id = -1;
@@ -101,7 +102,7 @@ public:
 		float sphere_radius = 0.0f;
 	};
 
-	struct RigidBucket {
+	struct GPUSceneBucket {
 		bool active = false;
 		RID bucket_rid;
 		RID material;
@@ -128,12 +129,14 @@ public:
 		AABB local_aabb;
 	};
 
-	struct RigidScene {
+	struct GPUScene {
 		bool initialized = false;
 		RID scenario;
 		bool enabled = true;
 		float main_lod_error_px = 1.5f;
 		float shadow_lod_error_px = 4.0f;
+		float main_min_screen_radius_px = 0.0f;
+		float shadow_min_screen_radius_px = 0.0f;
 
 		LocalVector<SurfaceGroup> surface_groups;
 		LocalVector<SurfaceGroupGPU> surface_groups_gpu;
@@ -144,7 +147,7 @@ public:
 		RID chunks_buffer;
 		uint32_t chunks_capacity = 0;
 
-		LocalVector<RigidBucket> buckets;
+		LocalVector<GPUSceneBucket> buckets;
 		LocalVector<InstanceTrack> instance_tracks;
 		bool bucket_bounds_dirty = false;
 
@@ -157,12 +160,12 @@ public:
 		RID commit_handles_buffer;
 		uint32_t commit_handles_capacity = 0;
 
-		LocalVector<RigidInstancePatch> pending_patches;
+		LocalVector<GPUSceneInstancePatch> pending_patches;
 		LocalVector<uint32_t> prev_moved_handles;
 	};
 
 private:
-	struct RigidBucketTag {};
+	struct GPUSceneBucketTag {};
 
 	struct VertexArrayKey {
 		uint64_t input_mask = 0;
@@ -223,13 +226,13 @@ private:
 		SCATTER_MODE_MAX = 2,
 	};
 
-	static RigidGPUSceneStorage *singleton;
+	static GPUSceneStorage *singleton;
 
 	bool supported = false;
 	bool resources_initialized = false;
 
-	mutable RID_Owner<RigidScene, true> scene_owner;
-	RID_Owner<RigidBucketTag> bucket_rid_owner;
+	mutable RID_Owner<GPUScene, true> scene_owner;
+	RID_Owner<GPUSceneBucketTag> bucket_rid_owner;
 	LocalVector<RID> active_scene_rids;
 
 	// Unified MegaPool buffers
@@ -251,49 +254,51 @@ private:
 
 	HashMap<VertexArrayKey, CachedVertexArray, VertexArrayKey> vertex_array_cache;
 
-	RigidSceneUnpackSurfaceShaderRD unpack_shader;
+	GpuSceneUnpackSurfaceShaderRD unpack_shader;
 	RID unpack_shader_version;
 	RID unpack_pipelines[UNPACK_MODE_MAX];
 
-	RigidSceneScatterShaderRD scatter_shader;
+	GpuSceneScatterShaderRD scatter_shader;
 	RID scatter_shader_version;
 	RID scatter_pipelines[SCATTER_MODE_MAX];
 
 	void _ensure_global_resources();
+	void _release_global_mega_pool();
 	void _clear_vertex_array_cache();
 	void _ensure_mega_vertex_capacity(uint32_t p_needed_vertices);
 	void _ensure_mega_index_capacity(uint32_t p_needed_indices);
 	void _resize_storage_buffer(RID &r_buffer, uint32_t &r_old_bytes, uint32_t p_new_bytes, bool p_indirect = false);
-	void _ensure_scene_instance_capacity(RigidScene *p_scene, uint32_t p_needed_instances);
-	void _track_instance(RigidScene *p_scene, uint32_t p_handle, int32_t p_new_bucket_id, uint32_t p_flags, const Vector3 &p_sphere_center, float p_sphere_radius);
-	void _flush_scene_geometry_tables(RigidScene *p_scene);
+	void _ensure_scene_instance_capacity(GPUScene *p_scene, uint32_t p_needed_instances);
+	void _track_instance(GPUScene *p_scene, uint32_t p_handle, int32_t p_new_bucket_id, uint32_t p_flags, const Vector3 &p_sphere_center, float p_sphere_radius);
+	void _flush_scene_geometry_tables(GPUScene *p_scene);
 
 public:
-	static RigidGPUSceneStorage *get_singleton() { return singleton; }
+	static GPUSceneStorage *get_singleton() { return singleton; }
 
-	RigidGPUSceneStorage();
-	~RigidGPUSceneStorage();
+	GPUSceneStorage();
+	~GPUSceneStorage();
 
 	bool is_supported() const { return supported; }
 
-	RID rigid_scene_allocate();
-	void rigid_scene_initialize(RID p_scene);
+	RID gpu_scene_allocate();
+	void gpu_scene_initialize(RID p_scene);
 	bool free(RID p_rid);
 
-	void rigid_scene_set_scenario(RID p_scene, RID p_scenario);
-	void rigid_scene_set_enabled(RID p_scene, bool p_enabled);
-	void rigid_scene_set_lod_bias(RID p_scene, float p_main_error_px, float p_shadow_error_px);
-	void rigid_scene_bind_mesh_surface(RID p_scene, int p_surface_group_id, RID p_mesh, int p_surface);
-	void rigid_scene_create_bucket(RID p_scene, int p_bucket_id, RID p_material, bool p_mirrored, uint32_t p_layers, int p_cast_shadow, bool p_non_uniform_scale);
-	void rigid_scene_destroy_bucket(RID p_scene, int p_bucket_id);
-	void rigid_scene_set_bucket_material(RID p_scene, int p_bucket_id, RID p_material);
-	void rigid_scene_set_bucket_shader_parameter(RID p_scene, int p_bucket_id, const StringName &p_param, const Variant &p_value);
-	void rigid_scene_update_instances_packed(RID p_scene, const PackedByteArray &p_packed_patches);
-	void rigid_scene_free_instances(RID p_scene, const PackedInt32Array &p_handles);
+	void gpu_scene_set_scenario(RID p_scene, RID p_scenario);
+	void gpu_scene_set_enabled(RID p_scene, bool p_enabled);
+	void gpu_scene_set_lod_bias(RID p_scene, float p_main_error_px, float p_shadow_error_px);
+	void gpu_scene_set_min_screen_radius(RID p_scene, float p_main_min_px, float p_shadow_min_px);
+	void gpu_scene_bind_mesh_surface(RID p_scene, int p_surface_group_id, RID p_mesh, int p_surface);
+	void gpu_scene_create_bucket(RID p_scene, int p_bucket_id, RID p_material, bool p_mirrored, uint32_t p_layers, int p_cast_shadow, bool p_non_uniform_scale);
+	void gpu_scene_destroy_bucket(RID p_scene, int p_bucket_id);
+	void gpu_scene_set_bucket_material(RID p_scene, int p_bucket_id, RID p_material);
+	void gpu_scene_set_bucket_shader_parameter(RID p_scene, int p_bucket_id, const StringName &p_param, const Variant &p_value);
+	void gpu_scene_update_instances_packed(RID p_scene, const PackedByteArray &p_packed_patches);
+	void gpu_scene_free_instances(RID p_scene, const PackedInt32Array &p_handles);
 
 	void flush_pending_updates();
-	void ensure_bucket_bounds_fresh(RigidScene *p_scene);
-	void get_scenes_for_scenario(RID p_scenario, LocalVector<RigidScene *> &r_scenes);
+	void ensure_bucket_bounds_fresh(GPUScene *p_scene);
+	void get_scenes_for_scenario(RID p_scenario, LocalVector<GPUScene *> &r_scenes);
 	void get_vertex_array_and_format(uint64_t p_input_mask, bool p_input_motion_vectors, RID &r_vertex_array, RD::VertexFormatID &r_vertex_format);
 	RID get_mega_index_array() const { return mega_index_array; }
 	RID get_default_dummy_ssbo() const { return default_dummy_ssbo; }

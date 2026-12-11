@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  rigid_gpu_scene_culler.cpp                                            */
+/*  gpu_scene_culler.cpp                                            */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -28,7 +28,7 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "rigid_gpu_scene_culler.h"
+#include "gpu_scene_culler.h"
 
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
@@ -46,7 +46,7 @@ static _FORCE_INLINE_ bool _aabb_intersects_frustum(const AABB &p_aabb, const Ve
 	const int start_p = p_skip_near ? 1 : 0;
 	for (int p = start_p; p < p_planes.size(); p++) {
 		const Plane &pl = p_planes[p];
-		// Outward-facing frustum planes match rigid_scene_cull.glsl: distance_to(n_vertex) > 0 is outside.
+		// Outward-facing frustum planes match gpu_scene_cull.glsl: distance_to(n_vertex) > 0 is outside.
 		Vector3 n_vertex(
 				pl.normal.x >= 0.0f ? min_p.x : max_p.x,
 				pl.normal.y >= 0.0f ? min_p.y : max_p.y,
@@ -68,16 +68,16 @@ static _FORCE_INLINE_ bool _aabb_intersects_sphere(const AABB &p_aabb, const Vec
 	return closest.distance_squared_to(p_center) <= p_radius * p_radius;
 }
 
-RigidGPUSceneCuller::~RigidGPUSceneCuller() {
+GPUSceneCuller::~GPUSceneCuller() {
 	cleanup();
 }
 
-void RigidGPUSceneCuller::initialize(RID p_transforms_shader) {
+void GPUSceneCuller::initialize(RID p_transforms_shader) {
 	if (initialized) {
 		return;
 	}
 	RD *rd = RD::get_singleton();
-	RendererRD::RigidGPUSceneStorage *storage = RendererRD::RigidGPUSceneStorage::get_singleton();
+	RendererRD::GPUSceneStorage *storage = RendererRD::GPUSceneStorage::get_singleton();
 	if (rd == nullptr || storage == nullptr || !storage->is_supported() || p_transforms_shader.is_null()) {
 		return;
 	}
@@ -92,7 +92,7 @@ void RigidGPUSceneCuller::initialize(RID p_transforms_shader) {
 	initialized = true;
 }
 
-void RigidGPUSceneCuller::cleanup() {
+void GPUSceneCuller::cleanup() {
 	RD *rd = RD::get_singleton();
 	if (rd != nullptr) {
 		for (ViewBuffers *vb : view_pool) {
@@ -141,14 +141,14 @@ void RigidGPUSceneCuller::cleanup() {
 	pool_cursor = 0;
 }
 
-void RigidGPUSceneCuller::begin_frame(uint64_t p_frame_number) {
+void GPUSceneCuller::begin_frame(uint64_t p_frame_number) {
 	if (last_frame_number != p_frame_number) {
 		last_frame_number = p_frame_number;
 		pool_cursor = 0;
 	}
 }
 
-RigidGPUSceneCuller::ViewBuffers *RigidGPUSceneCuller::_acquire_view_buffers(uint32_t p_bucket_count, uint32_t p_total_cmd_capacity, uint32_t p_transforms_vec4_count) {
+GPUSceneCuller::ViewBuffers *GPUSceneCuller::_acquire_view_buffers(uint32_t p_bucket_count, uint32_t p_total_cmd_capacity, uint32_t p_transforms_vec4_count) {
 	RD *rd = RD::get_singleton();
 	if (pool_cursor >= view_pool.size()) {
 		ViewBuffers *vb = memnew(ViewBuffers);
@@ -197,18 +197,18 @@ RigidGPUSceneCuller::ViewBuffers *RigidGPUSceneCuller::_acquire_view_buffers(uin
 	return vb;
 }
 
-void RigidGPUSceneCuller::cull_scenes(RID p_scenario, const ViewCullParams &p_params, LocalVector<CullViewResult> &r_results) {
+void GPUSceneCuller::cull_scenes(RID p_scenario, const ViewCullParams &p_params, LocalVector<CullViewResult> &r_results) {
 	r_results.clear();
 	if (!initialized || !p_scenario.is_valid()) {
 		return;
 	}
 
-	RendererRD::RigidGPUSceneStorage *storage = RendererRD::RigidGPUSceneStorage::get_singleton();
+	RendererRD::GPUSceneStorage *storage = RendererRD::GPUSceneStorage::get_singleton();
 	if (storage == nullptr || !storage->is_supported()) {
 		return;
 	}
 
-	thread_local LocalVector<RendererRD::RigidGPUSceneStorage::RigidScene *> scenes;
+	thread_local LocalVector<RendererRD::GPUSceneStorage::GPUScene *> scenes;
 	storage->get_scenes_for_scenario(p_scenario, scenes);
 	if (scenes.is_empty()) {
 		return;
@@ -225,7 +225,7 @@ void RigidGPUSceneCuller::cull_scenes(RID p_scenario, const ViewCullParams &p_pa
 
 	thread_local LocalVector<BucketMetaGPU> bucket_meta_cpu;
 
-	for (RendererRD::RigidGPUSceneStorage::RigidScene *scene : scenes) {
+	for (RendererRD::GPUSceneStorage::GPUScene *scene : scenes) {
 		if (scene == nullptr || scene->active_instance_hwm == 0 || !scene->instances_buffer.is_valid() ||
 				!scene->surface_groups_buffer.is_valid() || !scene->chunks_buffer.is_valid()) {
 			continue;
@@ -244,7 +244,7 @@ void RigidGPUSceneCuller::cull_scenes(RID p_scenario, const ViewCullParams &p_pa
 		result.scene = scene;
 
 		for (uint32_t b = 0; b < bucket_count; b++) {
-			const RendererRD::RigidGPUSceneStorage::RigidBucket &bucket = scene->buckets[b];
+			const RendererRD::GPUSceneStorage::GPUSceneBucket &bucket = scene->buckets[b];
 			BucketMetaGPU bm{};
 			const uint32_t pass_count = p_params.is_shadow ? bucket.shadow_instance_count : bucket.visible_instance_count;
 			if (bucket.active && pass_count > 0 && (bucket.layers & p_params.visible_layers) != 0) {
@@ -325,6 +325,24 @@ void RigidGPUSceneCuller::cull_scenes(RID p_scenario, const ViewCullParams &p_pa
 		ubo.lod_params[1] = (!p_params.is_shadow && p_params.is_orthogonal) ? 1.0f : 0.0f;
 		ubo.lod_params[2] = p_params.is_shadow ? 1.0f : 0.0f;
 		ubo.lod_params[3] = p_params.use_dp ? p_params.dp_max_range : 0.0f;
+
+		float min_screen_px = p_params.is_shadow ? scene->shadow_min_screen_radius_px : scene->main_min_screen_radius_px;
+		if (p_params.use_dp) {
+			min_screen_px = 0.0f;
+		}
+		float view_proj_width_mult = MAX(Math::abs(p_params.cam_projection.get_lod_multiplier()), 1e-5f);
+		float min_screen_ratio = (min_screen_px > 0.0f && p_params.cull_viewport_width > 0) ? (min_screen_px / float(p_params.cull_viewport_width)) : 0.0f;
+		float ortho_min_world_radius = p_params.is_orthogonal ? (min_screen_ratio * view_proj_width_mult) : 0.0f;
+
+		ubo.cull_cam_pos[0] = p_params.cam_transform.origin.x;
+		ubo.cull_cam_pos[1] = p_params.cam_transform.origin.y;
+		ubo.cull_cam_pos[2] = p_params.cam_transform.origin.z;
+		ubo.cull_cam_pos[3] = 0.0f;
+
+		ubo.cull_params[0] = min_screen_ratio;
+		ubo.cull_params[1] = p_params.is_orthogonal ? 1.0f : 0.0f;
+		ubo.cull_params[2] = view_proj_width_mult;
+		ubo.cull_params[3] = ortho_min_world_radius;
 
 		ubo.counts[0] = scene->active_instance_hwm;
 		ubo.counts[1] = scene->surface_groups_gpu.size();

@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  rigid_gpu_scene_storage.cpp                                           */
+/*  gpu_scene_storage.cpp                                           */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -28,7 +28,7 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "rigid_gpu_scene_storage.h"
+#include "gpu_scene_storage.h"
 
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
@@ -46,21 +46,21 @@ enum {
 	UNPACK_FLAG_HAS_UV2 = 1u << 5,
 };
 
-RigidGPUSceneStorage *RigidGPUSceneStorage::singleton = nullptr;
+GPUSceneStorage *GPUSceneStorage::singleton = nullptr;
 
-RigidGPUSceneStorage::RigidGPUSceneStorage() {
+GPUSceneStorage::GPUSceneStorage() {
 	singleton = this;
 	RD *rd = RD::get_singleton();
 	supported = rd != nullptr && rd->has_feature(RD::SUPPORTS_DRAW_INDIRECT_COUNT) && rd->has_feature(RD::SUPPORTS_HALF_FLOAT);
 }
 
-RigidGPUSceneStorage::~RigidGPUSceneStorage() {
+GPUSceneStorage::~GPUSceneStorage() {
 	for (const RID &scene_rid : active_scene_rids) {
-		RigidScene *scene = scene_owner.get_or_null(scene_rid);
+		GPUScene *scene = scene_owner.get_or_null(scene_rid);
 		if (scene == nullptr) {
 			continue;
 		}
-		for (RigidBucket &bucket : scene->buckets) {
+		for (GPUSceneBucket &bucket : scene->buckets) {
 			if (bucket.active && bucket.bucket_rid.is_valid()) {
 				bucket.uniforms.free(bucket.bucket_rid);
 				bucket_rid_owner.free(bucket.bucket_rid);
@@ -88,31 +88,10 @@ RigidGPUSceneStorage::~RigidGPUSceneStorage() {
 	}
 	active_scene_rids.clear();
 
-	_clear_vertex_array_cache();
+	_release_global_mega_pool();
 
 	RD *rd = RD::get_singleton();
 	if (rd != nullptr && resources_initialized) {
-		if (mega_index_array.is_valid()) {
-			rd->free_rid(mega_index_array);
-		}
-		if (mega_index_buffer.is_valid()) {
-			rd->free_rid(mega_index_buffer);
-		}
-		if (mega_pos_buffer.is_valid()) {
-			rd->free_rid(mega_pos_buffer);
-		}
-		if (mega_norm_tan_buffer.is_valid()) {
-			rd->free_rid(mega_norm_tan_buffer);
-		}
-		if (mega_color_buffer.is_valid()) {
-			rd->free_rid(mega_color_buffer);
-		}
-		if (mega_uv_buffer.is_valid()) {
-			rd->free_rid(mega_uv_buffer);
-		}
-		if (mega_uv2_buffer.is_valid()) {
-			rd->free_rid(mega_uv2_buffer);
-		}
 		if (default_zero_vb.is_valid()) {
 			rd->free_rid(default_zero_vb);
 		}
@@ -142,7 +121,46 @@ RigidGPUSceneStorage::~RigidGPUSceneStorage() {
 	}
 }
 
-void RigidGPUSceneStorage::_clear_vertex_array_cache() {
+void GPUSceneStorage::_release_global_mega_pool() {
+	_clear_vertex_array_cache();
+	RD *rd = RD::get_singleton();
+	if (rd != nullptr) {
+		if (mega_index_array.is_valid()) {
+			rd->free_rid(mega_index_array);
+		}
+		if (mega_index_buffer.is_valid()) {
+			rd->free_rid(mega_index_buffer);
+		}
+		if (mega_pos_buffer.is_valid()) {
+			rd->free_rid(mega_pos_buffer);
+		}
+		if (mega_norm_tan_buffer.is_valid()) {
+			rd->free_rid(mega_norm_tan_buffer);
+		}
+		if (mega_color_buffer.is_valid()) {
+			rd->free_rid(mega_color_buffer);
+		}
+		if (mega_uv_buffer.is_valid()) {
+			rd->free_rid(mega_uv_buffer);
+		}
+		if (mega_uv2_buffer.is_valid()) {
+			rd->free_rid(mega_uv2_buffer);
+		}
+	}
+	mega_index_array = RID();
+	mega_index_buffer = RID();
+	mega_pos_buffer = RID();
+	mega_norm_tan_buffer = RID();
+	mega_color_buffer = RID();
+	mega_uv_buffer = RID();
+	mega_uv2_buffer = RID();
+	mega_vertex_capacity = 0;
+	mega_vertex_used = 0;
+	mega_index_capacity = 0;
+	mega_index_used = 0;
+}
+
+void GPUSceneStorage::_clear_vertex_array_cache() {
 	RD *rd = RD::get_singleton();
 	if (rd != nullptr) {
 		for (const KeyValue<VertexArrayKey, CachedVertexArray> &kv : vertex_array_cache) {
@@ -154,7 +172,7 @@ void RigidGPUSceneStorage::_clear_vertex_array_cache() {
 	vertex_array_cache.clear();
 }
 
-void RigidGPUSceneStorage::_resize_storage_buffer(RID &r_buffer, uint32_t &r_old_bytes, uint32_t p_new_bytes, bool p_indirect) {
+void GPUSceneStorage::_resize_storage_buffer(RID &r_buffer, uint32_t &r_old_bytes, uint32_t p_new_bytes, bool p_indirect) {
 	RD *rd = RD::get_singleton();
 	BitField<RD::BufferCreationBits> creation_bits = RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT;
 	if (!p_indirect) {
@@ -172,7 +190,7 @@ void RigidGPUSceneStorage::_resize_storage_buffer(RID &r_buffer, uint32_t &r_old
 	r_old_bytes = p_new_bytes;
 }
 
-void RigidGPUSceneStorage::_ensure_global_resources() {
+void GPUSceneStorage::_ensure_global_resources() {
 	if (resources_initialized || !supported) {
 		return;
 	}
@@ -214,7 +232,7 @@ void RigidGPUSceneStorage::_ensure_global_resources() {
 	}
 }
 
-void RigidGPUSceneStorage::_ensure_mega_vertex_capacity(uint32_t p_needed_vertices) {
+void GPUSceneStorage::_ensure_mega_vertex_capacity(uint32_t p_needed_vertices) {
 	if (p_needed_vertices <= mega_vertex_capacity) {
 		return;
 	}
@@ -247,7 +265,7 @@ void RigidGPUSceneStorage::_ensure_mega_vertex_capacity(uint32_t p_needed_vertic
 	_clear_vertex_array_cache();
 }
 
-void RigidGPUSceneStorage::_ensure_mega_index_capacity(uint32_t p_needed_indices) {
+void GPUSceneStorage::_ensure_mega_index_capacity(uint32_t p_needed_indices) {
 	if (p_needed_indices <= mega_index_capacity) {
 		return;
 	}
@@ -276,7 +294,7 @@ void RigidGPUSceneStorage::_ensure_mega_index_capacity(uint32_t p_needed_indices
 	mega_index_array = rd->index_array_create(mega_index_buffer, 0, mega_index_capacity);
 }
 
-void RigidGPUSceneStorage::_ensure_scene_instance_capacity(RigidScene *p_scene, uint32_t p_needed_instances) {
+void GPUSceneStorage::_ensure_scene_instance_capacity(GPUScene *p_scene, uint32_t p_needed_instances) {
 	if (p_needed_instances <= p_scene->instance_capacity) {
 		return;
 	}
@@ -286,17 +304,17 @@ void RigidGPUSceneStorage::_ensure_scene_instance_capacity(RigidScene *p_scene, 
 	while (new_cap < p_needed_instances) {
 		new_cap *= 2u;
 	}
-	uint32_t new_bytes = new_cap * sizeof(RigidInstanceGPU);
+	uint32_t new_bytes = new_cap * sizeof(GPUSceneInstanceGPU);
 	RID new_buf = rd->storage_buffer_create(new_bytes);
 	if (p_scene->instances_buffer.is_valid()) {
 		if (old_cap > 0) {
-			rd->buffer_copy(p_scene->instances_buffer, new_buf, 0, 0, old_cap * sizeof(RigidInstanceGPU));
+			rd->buffer_copy(p_scene->instances_buffer, new_buf, 0, 0, old_cap * sizeof(GPUSceneInstanceGPU));
 		}
 		rd->free_rid(p_scene->instances_buffer);
 	}
 	// Zero-init newly grown tail so uninitialized handles have ids.w == 0 (invisible).
 	if (new_cap > old_cap) {
-		uint32_t tail_offset = old_cap * sizeof(RigidInstanceGPU);
+		uint32_t tail_offset = old_cap * sizeof(GPUSceneInstanceGPU);
 		rd->buffer_clear(new_buf, tail_offset, new_bytes - tail_offset);
 	}
 	p_scene->instances_buffer = new_buf;
@@ -304,12 +322,12 @@ void RigidGPUSceneStorage::_ensure_scene_instance_capacity(RigidScene *p_scene, 
 }
 
 static _FORCE_INLINE_ bool _flags_draw_main(uint32_t p_flags) {
-	return (p_flags & RigidGPUSceneStorage::INSTANCE_FLAG_VISIBLE) != 0u &&
-			(p_flags & RigidGPUSceneStorage::INSTANCE_FLAG_SHADOW_ONLY) == 0u;
+	return (p_flags & GPUSceneStorage::INSTANCE_FLAG_VISIBLE) != 0u &&
+			(p_flags & GPUSceneStorage::INSTANCE_FLAG_SHADOW_ONLY) == 0u;
 }
 
 static _FORCE_INLINE_ bool _flags_draw_shadow(uint32_t p_flags) {
-	return (p_flags & (RigidGPUSceneStorage::INSTANCE_FLAG_CAST_SHADOW | RigidGPUSceneStorage::INSTANCE_FLAG_SHADOW_ONLY)) != 0u;
+	return (p_flags & (GPUSceneStorage::INSTANCE_FLAG_CAST_SHADOW | GPUSceneStorage::INSTANCE_FLAG_SHADOW_ONLY)) != 0u;
 }
 
 static _FORCE_INLINE_ AABB _sphere_to_aabb(const Vector3 &p_center, float p_radius) {
@@ -318,7 +336,7 @@ static _FORCE_INLINE_ AABB _sphere_to_aabb(const Vector3 &p_center, float p_radi
 	return AABB(p_center - ext, ext * 2.0f);
 }
 
-void RigidGPUSceneStorage::_track_instance(RigidScene *p_scene, uint32_t p_handle, int32_t p_new_bucket_id, uint32_t p_flags, const Vector3 &p_sphere_center, float p_sphere_radius) {
+void GPUSceneStorage::_track_instance(GPUScene *p_scene, uint32_t p_handle, int32_t p_new_bucket_id, uint32_t p_flags, const Vector3 &p_sphere_center, float p_sphere_radius) {
 	if (p_handle >= p_scene->instance_tracks.size()) {
 		p_scene->instance_tracks.resize(p_handle + 1u);
 	}
@@ -336,7 +354,7 @@ void RigidGPUSceneStorage::_track_instance(RigidScene *p_scene, uint32_t p_handl
 	const bool new_shadow = eff_bucket >= 0 && _flags_draw_shadow(eff_flags);
 
 	if (old_valid) {
-		RigidBucket &old_b = p_scene->buckets[old_bucket_id];
+		GPUSceneBucket &old_b = p_scene->buckets[old_bucket_id];
 		if ((old_main || old_shadow) && old_b.instance_count_estimate > 0) {
 			old_b.instance_count_estimate--;
 		}
@@ -349,7 +367,7 @@ void RigidGPUSceneStorage::_track_instance(RigidScene *p_scene, uint32_t p_handl
 	}
 
 	if (eff_bucket >= 0) {
-		RigidBucket &new_b = p_scene->buckets[eff_bucket];
+		GPUSceneBucket &new_b = p_scene->buckets[eff_bucket];
 		if (new_main || new_shadow) {
 			new_b.instance_count_estimate++;
 		}
@@ -382,11 +400,11 @@ void RigidGPUSceneStorage::_track_instance(RigidScene *p_scene, uint32_t p_handl
 	track.sphere_radius = p_sphere_radius;
 }
 
-void RigidGPUSceneStorage::ensure_bucket_bounds_fresh(RigidScene *p_scene) {
+void GPUSceneStorage::ensure_bucket_bounds_fresh(GPUScene *p_scene) {
 	if (p_scene == nullptr || !p_scene->bucket_bounds_dirty) {
 		return;
 	}
-	for (RigidBucket &bucket : p_scene->buckets) {
+	for (GPUSceneBucket &bucket : p_scene->buckets) {
 		bucket.has_main_bounds = false;
 		bucket.has_shadow_bounds = false;
 		bucket.main_world_bounds = AABB();
@@ -397,7 +415,7 @@ void RigidGPUSceneStorage::ensure_bucket_bounds_fresh(RigidScene *p_scene) {
 		if (track.bucket_id < 0 || uint32_t(track.bucket_id) >= bucket_count || track.sphere_radius <= 0.0f) {
 			continue;
 		}
-		RigidBucket &bucket = p_scene->buckets[track.bucket_id];
+		GPUSceneBucket &bucket = p_scene->buckets[track.bucket_id];
 		if (!bucket.active) {
 			continue;
 		}
@@ -414,26 +432,26 @@ void RigidGPUSceneStorage::ensure_bucket_bounds_fresh(RigidScene *p_scene) {
 	p_scene->bucket_bounds_dirty = false;
 }
 
-RID RigidGPUSceneStorage::rigid_scene_allocate() {
+RID GPUSceneStorage::gpu_scene_allocate() {
 	return scene_owner.allocate_rid();
 }
 
-void RigidGPUSceneStorage::rigid_scene_initialize(RID p_scene) {
+void GPUSceneStorage::gpu_scene_initialize(RID p_scene) {
 	_ensure_global_resources();
-	scene_owner.initialize_rid(p_scene, RigidScene());
-	RigidScene *scene = scene_owner.get_or_null(p_scene);
+	scene_owner.initialize_rid(p_scene, GPUScene());
+	GPUScene *scene = scene_owner.get_or_null(p_scene);
 	ERR_FAIL_NULL(scene);
 	scene->initialized = true;
 	active_scene_rids.push_back(p_scene);
 }
 
-bool RigidGPUSceneStorage::free(RID p_rid) {
+bool GPUSceneStorage::free(RID p_rid) {
 	if (!scene_owner.owns(p_rid)) {
 		return false;
 	}
-	RigidScene *scene = scene_owner.get_or_null(p_rid);
+	GPUScene *scene = scene_owner.get_or_null(p_rid);
 	if (scene != nullptr) {
-		for (RigidBucket &bucket : scene->buckets) {
+		for (GPUSceneBucket &bucket : scene->buckets) {
 			if (bucket.active && bucket.bucket_rid.is_valid()) {
 				bucket.uniforms.free(bucket.bucket_rid);
 				bucket_rid_owner.free(bucket.bucket_rid);
@@ -460,31 +478,41 @@ bool RigidGPUSceneStorage::free(RID p_rid) {
 	}
 	scene_owner.free(p_rid);
 	active_scene_rids.erase(p_rid);
+	if (active_scene_rids.is_empty()) {
+		_release_global_mega_pool();
+	}
 	return true;
 }
 
-void RigidGPUSceneStorage::rigid_scene_set_scenario(RID p_scene, RID p_scenario) {
-	RigidScene *scene = scene_owner.get_or_null(p_scene);
+void GPUSceneStorage::gpu_scene_set_scenario(RID p_scene, RID p_scenario) {
+	GPUScene *scene = scene_owner.get_or_null(p_scene);
 	ERR_FAIL_NULL(scene);
 	scene->scenario = p_scenario;
 }
 
-void RigidGPUSceneStorage::rigid_scene_set_enabled(RID p_scene, bool p_enabled) {
-	RigidScene *scene = scene_owner.get_or_null(p_scene);
+void GPUSceneStorage::gpu_scene_set_enabled(RID p_scene, bool p_enabled) {
+	GPUScene *scene = scene_owner.get_or_null(p_scene);
 	ERR_FAIL_NULL(scene);
 	scene->enabled = p_enabled;
 }
 
-void RigidGPUSceneStorage::rigid_scene_set_lod_bias(RID p_scene, float p_main_error_px, float p_shadow_error_px) {
-	RigidScene *scene = scene_owner.get_or_null(p_scene);
+void GPUSceneStorage::gpu_scene_set_lod_bias(RID p_scene, float p_main_error_px, float p_shadow_error_px) {
+	GPUScene *scene = scene_owner.get_or_null(p_scene);
 	ERR_FAIL_NULL(scene);
 	scene->main_lod_error_px = MAX(0.0f, p_main_error_px);
 	scene->shadow_lod_error_px = MAX(0.0f, p_shadow_error_px);
 }
 
-void RigidGPUSceneStorage::rigid_scene_bind_mesh_surface(RID p_scene, int p_surface_group_id, RID p_mesh, int p_surface) {
+void GPUSceneStorage::gpu_scene_set_min_screen_radius(RID p_scene, float p_main_min_px, float p_shadow_min_px) {
+	GPUScene *scene = scene_owner.get_or_null(p_scene);
+	ERR_FAIL_NULL(scene);
+	scene->main_min_screen_radius_px = MAX(0.0f, p_main_min_px);
+	scene->shadow_min_screen_radius_px = MAX(0.0f, p_shadow_min_px);
+}
+
+void GPUSceneStorage::gpu_scene_bind_mesh_surface(RID p_scene, int p_surface_group_id, RID p_mesh, int p_surface) {
 	ERR_FAIL_COND(p_surface_group_id < 0);
-	RigidScene *scene = scene_owner.get_or_null(p_scene);
+	GPUScene *scene = scene_owner.get_or_null(p_scene);
 	ERR_FAIL_NULL(scene);
 	if (!supported) {
 		return;
@@ -512,19 +540,19 @@ void RigidGPUSceneStorage::rigid_scene_bind_mesh_surface(RID p_scene, int p_surf
 	ERR_FAIL_NULL(mesh_storage);
 	int surf_count = mesh_storage->mesh_get_surface_count(p_mesh);
 	ERR_FAIL_INDEX(p_surface, surf_count);
-	ERR_FAIL_COND_MSG(mesh_storage->mesh_get_blend_shape_count(p_mesh) > 0, "RigidGPUScene does not support blend shape meshes.");
+	ERR_FAIL_COND_MSG(mesh_storage->mesh_get_blend_shape_count(p_mesh) > 0, "GPUScene does not support blend shape meshes.");
 
 	void *surf = mesh_storage->mesh_get_surface(p_mesh, uint32_t(p_surface));
 	ERR_FAIL_NULL(surf);
 
 	if (mesh_storage->mesh_surface_get_primitive(surf) != RSE::PRIMITIVE_TRIANGLES) {
-		ERR_FAIL_MSG("RigidGPUScene only supports PRIMITIVE_TRIANGLES surfaces.");
+		ERR_FAIL_MSG("GPUScene only supports PRIMITIVE_TRIANGLES surfaces.");
 	}
 	uint64_t format = mesh_storage->mesh_surface_get_format(surf);
 	constexpr uint64_t forbidden = RSE::ARRAY_FLAG_USE_2D_VERTICES | RSE::ARRAY_FORMAT_BONES | RSE::ARRAY_FORMAT_WEIGHTS |
 			RSE::ARRAY_FORMAT_CUSTOM0 | RSE::ARRAY_FORMAT_CUSTOM1 | RSE::ARRAY_FORMAT_CUSTOM2 | RSE::ARRAY_FORMAT_CUSTOM3;
 	if ((format & forbidden) != 0) {
-		ERR_FAIL_MSG("RigidGPUScene surface has unsupported vertex format flags.");
+		ERR_FAIL_MSG("GPUScene surface has unsupported vertex format flags.");
 	}
 
 	uint32_t vertex_count = mesh_storage->mesh_surface_get_vertex_count(surf);
@@ -702,27 +730,32 @@ void RigidGPUSceneStorage::rigid_scene_bind_mesh_surface(RID p_scene, int p_surf
 	group.chunk_count = total_chunks;
 	group.local_aabb = aabb;
 
-	Vector3 center = aabb.position + aabb.size * 0.5f;
-	float radius = aabb.size.length() * 0.5f;
+	Vector3 half_ext = aabb.size * 0.5f;
+	Vector3 center = aabb.position + half_ext;
+	float radius = half_ext.length();
 	group_gpu.first_chunk = first_chunk;
 	group_gpu.chunk_count = total_chunks;
 	group_gpu.valid = 1u;
-	group_gpu.local_bounds[0] = center.x;
-	group_gpu.local_bounds[1] = center.y;
-	group_gpu.local_bounds[2] = center.z;
-	group_gpu.local_bounds[3] = radius;
+	group_gpu.local_center[0] = center.x;
+	group_gpu.local_center[1] = center.y;
+	group_gpu.local_center[2] = center.z;
+	group_gpu.local_center[3] = radius;
+	group_gpu.local_extent[0] = half_ext.x;
+	group_gpu.local_extent[1] = half_ext.y;
+	group_gpu.local_extent[2] = half_ext.z;
+	group_gpu.local_extent[3] = 0.0f;
 	scene->geometry_tables_dirty = true;
 }
 
-void RigidGPUSceneStorage::rigid_scene_create_bucket(RID p_scene, int p_bucket_id, RID p_material, bool p_mirrored, uint32_t p_layers, int p_cast_shadow, bool p_non_uniform_scale) {
+void GPUSceneStorage::gpu_scene_create_bucket(RID p_scene, int p_bucket_id, RID p_material, bool p_mirrored, uint32_t p_layers, int p_cast_shadow, bool p_non_uniform_scale) {
 	ERR_FAIL_COND(p_bucket_id < 0);
-	RigidScene *scene = scene_owner.get_or_null(p_scene);
+	GPUScene *scene = scene_owner.get_or_null(p_scene);
 	ERR_FAIL_NULL(scene);
 
 	if (uint32_t(p_bucket_id) >= scene->buckets.size()) {
 		scene->buckets.resize(p_bucket_id + 1);
 	}
-	RigidBucket &bucket = scene->buckets[p_bucket_id];
+	GPUSceneBucket &bucket = scene->buckets[p_bucket_id];
 	if (bucket.active && bucket.bucket_rid.is_valid()) {
 		bucket.uniforms.free(bucket.bucket_rid);
 		bucket_rid_owner.free(bucket.bucket_rid);
@@ -733,9 +766,9 @@ void RigidGPUSceneStorage::rigid_scene_create_bucket(RID p_scene, int p_bucket_i
 			}
 		}
 	}
-	bucket = RigidBucket{};
+	bucket = GPUSceneBucket{};
 	bucket.active = true;
-	bucket.bucket_rid = bucket_rid_owner.make_rid(RigidBucketTag{});
+	bucket.bucket_rid = bucket_rid_owner.make_rid(GPUSceneBucketTag{});
 	bucket.material = p_material;
 	bucket.mirrored = p_mirrored;
 	bucket.layers = p_layers;
@@ -750,17 +783,17 @@ void RigidGPUSceneStorage::rigid_scene_create_bucket(RID p_scene, int p_bucket_i
 	bucket.uniforms.materials_finish(bucket.bucket_rid);
 }
 
-void RigidGPUSceneStorage::rigid_scene_destroy_bucket(RID p_scene, int p_bucket_id) {
-	RigidScene *scene = scene_owner.get_or_null(p_scene);
+void GPUSceneStorage::gpu_scene_destroy_bucket(RID p_scene, int p_bucket_id) {
+	GPUScene *scene = scene_owner.get_or_null(p_scene);
 	ERR_FAIL_NULL(scene);
 	ERR_FAIL_INDEX(p_bucket_id, (int)scene->buckets.size());
 
-	RigidBucket &bucket = scene->buckets[p_bucket_id];
+	GPUSceneBucket &bucket = scene->buckets[p_bucket_id];
 	if (bucket.active && bucket.bucket_rid.is_valid()) {
 		bucket.uniforms.free(bucket.bucket_rid);
 		bucket_rid_owner.free(bucket.bucket_rid);
 	}
-	bucket = RigidBucket{};
+	bucket = GPUSceneBucket{};
 	for (InstanceTrack &track : scene->instance_tracks) {
 		if (track.bucket_id == p_bucket_id) {
 			track.bucket_id = -1;
@@ -770,12 +803,12 @@ void RigidGPUSceneStorage::rigid_scene_destroy_bucket(RID p_scene, int p_bucket_
 	scene->bucket_bounds_dirty = true;
 }
 
-void RigidGPUSceneStorage::rigid_scene_set_bucket_material(RID p_scene, int p_bucket_id, RID p_material) {
-	RigidScene *scene = scene_owner.get_or_null(p_scene);
+void GPUSceneStorage::gpu_scene_set_bucket_material(RID p_scene, int p_bucket_id, RID p_material) {
+	GPUScene *scene = scene_owner.get_or_null(p_scene);
 	ERR_FAIL_NULL(scene);
 	ERR_FAIL_INDEX(p_bucket_id, (int)scene->buckets.size());
 
-	RigidBucket &bucket = scene->buckets[p_bucket_id];
+	GPUSceneBucket &bucket = scene->buckets[p_bucket_id];
 	ERR_FAIL_COND(!bucket.active);
 	if (bucket.material == p_material) {
 		return;
@@ -788,26 +821,26 @@ void RigidGPUSceneStorage::rigid_scene_set_bucket_material(RID p_scene, int p_bu
 	bucket.uniforms.materials_finish(bucket.bucket_rid);
 }
 
-void RigidGPUSceneStorage::rigid_scene_set_bucket_shader_parameter(RID p_scene, int p_bucket_id, const StringName &p_param, const Variant &p_value) {
-	RigidScene *scene = scene_owner.get_or_null(p_scene);
+void GPUSceneStorage::gpu_scene_set_bucket_shader_parameter(RID p_scene, int p_bucket_id, const StringName &p_param, const Variant &p_value) {
+	GPUScene *scene = scene_owner.get_or_null(p_scene);
 	ERR_FAIL_NULL(scene);
 	ERR_FAIL_INDEX(p_bucket_id, (int)scene->buckets.size());
 
-	RigidBucket &bucket = scene->buckets[p_bucket_id];
+	GPUSceneBucket &bucket = scene->buckets[p_bucket_id];
 	ERR_FAIL_COND(!bucket.active || !bucket.bucket_rid.is_valid());
 	bucket.uniforms.set(bucket.bucket_rid, p_param, p_value);
 }
 
-void RigidGPUSceneStorage::rigid_scene_update_instances_packed(RID p_scene, const PackedByteArray &p_packed_patches) {
-	RigidScene *scene = scene_owner.get_or_null(p_scene);
+void GPUSceneStorage::gpu_scene_update_instances_packed(RID p_scene, const PackedByteArray &p_packed_patches) {
+	GPUScene *scene = scene_owner.get_or_null(p_scene);
 	ERR_FAIL_NULL(scene);
 	if (p_packed_patches.is_empty()) {
 		return;
 	}
-	ERR_FAIL_COND_MSG((p_packed_patches.size() % sizeof(RigidInstancePatch)) != 0, "Packed patch size must be a multiple of 128 bytes.");
+	ERR_FAIL_COND_MSG((p_packed_patches.size() % sizeof(GPUSceneInstancePatch)) != 0, "Packed patch size must be a multiple of 128 bytes.");
 
-	uint32_t count = uint32_t(p_packed_patches.size() / sizeof(RigidInstancePatch));
-	const RigidInstancePatch *src = reinterpret_cast<const RigidInstancePatch *>(p_packed_patches.ptr());
+	uint32_t count = uint32_t(p_packed_patches.size() / sizeof(GPUSceneInstancePatch));
+	const GPUSceneInstancePatch *src = reinterpret_cast<const GPUSceneInstancePatch *>(p_packed_patches.ptr());
 	uint32_t dst_ofs = scene->pending_patches.size();
 	scene->pending_patches.resize(dst_ofs + count);
 	memcpy(scene->pending_patches.ptr() + dst_ofs, src, p_packed_patches.size());
@@ -826,8 +859,8 @@ void RigidGPUSceneStorage::rigid_scene_update_instances_packed(RID p_scene, cons
 	}
 }
 
-void RigidGPUSceneStorage::rigid_scene_free_instances(RID p_scene, const PackedInt32Array &p_handles) {
-	RigidScene *scene = scene_owner.get_or_null(p_scene);
+void GPUSceneStorage::gpu_scene_free_instances(RID p_scene, const PackedInt32Array &p_handles) {
+	GPUScene *scene = scene_owner.get_or_null(p_scene);
 	ERR_FAIL_NULL(scene);
 	if (p_handles.is_empty()) {
 		return;
@@ -835,12 +868,12 @@ void RigidGPUSceneStorage::rigid_scene_free_instances(RID p_scene, const PackedI
 	uint32_t count = uint32_t(p_handles.size());
 	uint32_t dst_ofs = scene->pending_patches.size();
 	scene->pending_patches.resize(dst_ofs + count);
-	RigidInstancePatch zero_patch{};
+	GPUSceneInstancePatch zero_patch{};
 	zero_patch.state[1] = 1u; // reset_prev = 1
 	for (uint32_t i = 0; i < count; i++) {
 		int32_t h = p_handles[i];
 		ERR_CONTINUE(h < 0);
-		RigidInstancePatch patch = zero_patch;
+		GPUSceneInstancePatch patch = zero_patch;
 		patch.meta[0] = uint32_t(h);
 		scene->pending_patches[dst_ofs + i] = patch;
 		if (uint32_t(h) + 1u > scene->active_instance_hwm) {
@@ -850,7 +883,7 @@ void RigidGPUSceneStorage::rigid_scene_free_instances(RID p_scene, const PackedI
 	}
 }
 
-void RigidGPUSceneStorage::_flush_scene_geometry_tables(RigidScene *p_scene) {
+void GPUSceneStorage::_flush_scene_geometry_tables(GPUScene *p_scene) {
 	if (!p_scene->geometry_tables_dirty) {
 		return;
 	}
@@ -884,7 +917,7 @@ void RigidGPUSceneStorage::_flush_scene_geometry_tables(RigidScene *p_scene) {
 	}
 }
 
-void RigidGPUSceneStorage::flush_pending_updates() {
+void GPUSceneStorage::flush_pending_updates() {
 	if (!supported || !resources_initialized) {
 		return;
 	}
@@ -892,7 +925,7 @@ void RigidGPUSceneStorage::flush_pending_updates() {
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
 
 	for (const RID &scene_rid : active_scene_rids) {
-		RigidScene *scene = scene_owner.get_or_null(scene_rid);
+		GPUScene *scene = scene_owner.get_or_null(scene_rid);
 		if (scene == nullptr) {
 			continue;
 		}
@@ -942,7 +975,7 @@ void RigidGPUSceneStorage::flush_pending_updates() {
 				handle_to_slot.reserve(scene->pending_patches.size());
 				uint32_t compacted = 0;
 				for (uint32_t i = 0; i < scene->pending_patches.size(); i++) {
-					const RigidInstancePatch &patch = scene->pending_patches[i];
+					const GPUSceneInstancePatch &patch = scene->pending_patches[i];
 					uint32_t h = patch.meta[0];
 					if (uint32_t *existing = handle_to_slot.getptr(h)) {
 						uint32_t merged_reset = scene->pending_patches[*existing].state[1] | patch.state[1];
@@ -960,12 +993,12 @@ void RigidGPUSceneStorage::flush_pending_updates() {
 			}
 
 			uint32_t patch_count = scene->pending_patches.size();
-			uint32_t patch_bytes = patch_count * sizeof(RigidInstancePatch);
+			uint32_t patch_bytes = patch_count * sizeof(GPUSceneInstancePatch);
 			if (patch_bytes > scene->patch_staging_capacity) {
 				if (scene->patch_staging_buffer.is_valid()) {
 					rd->free_rid(scene->patch_staging_buffer);
 				}
-				uint32_t cap = MAX(256u * uint32_t(sizeof(RigidInstancePatch)), patch_bytes * 2u);
+				uint32_t cap = MAX(256u * uint32_t(sizeof(GPUSceneInstancePatch)), patch_bytes * 2u);
 				scene->patch_staging_buffer = rd->storage_buffer_create(cap);
 				scene->patch_staging_capacity = cap;
 			}
@@ -993,20 +1026,20 @@ void RigidGPUSceneStorage::flush_pending_updates() {
 	}
 }
 
-void RigidGPUSceneStorage::get_scenes_for_scenario(RID p_scenario, LocalVector<RigidScene *> &r_scenes) {
+void GPUSceneStorage::get_scenes_for_scenario(RID p_scenario, LocalVector<GPUScene *> &r_scenes) {
 	r_scenes.clear();
 	if (!supported || !p_scenario.is_valid()) {
 		return;
 	}
 	for (const RID &scene_rid : active_scene_rids) {
-		RigidScene *scene = scene_owner.get_or_null(scene_rid);
+		GPUScene *scene = scene_owner.get_or_null(scene_rid);
 		if (scene != nullptr && scene->enabled && scene->scenario == p_scenario && scene->active_instance_hwm > 0) {
 			r_scenes.push_back(scene);
 		}
 	}
 }
 
-void RigidGPUSceneStorage::get_vertex_array_and_format(uint64_t p_input_mask, bool p_input_motion_vectors, RID &r_vertex_array, RD::VertexFormatID &r_vertex_format) {
+void GPUSceneStorage::get_vertex_array_and_format(uint64_t p_input_mask, bool p_input_motion_vectors, RID &r_vertex_array, RD::VertexFormatID &r_vertex_format) {
 	_ensure_global_resources();
 	VertexArrayKey key{ p_input_mask, p_input_motion_vectors };
 	if (const CachedVertexArray *cached = vertex_array_cache.getptr(key)) {
@@ -1086,6 +1119,28 @@ void RigidGPUSceneStorage::get_vertex_array_and_format(uint64_t p_input_mask, bo
 			buffers.push_back(buf);
 			offsets.push_back(0);
 		}
+	}
+
+	const bool has_prev_tangent = p_input_motion_vectors && (p_input_mask & (1ULL << RSE::ARRAY_TANGENT));
+	if (!has_prev_tangent && (p_input_mask & (1ULL << 14))) {
+		RD::VertexAttribute vd;
+		vd.location = 14;
+		vd.offset = 0;
+		vd.format = RD::DATA_FORMAT_R32G32B32A32_UINT;
+		vd.stride = 0;
+		attributes.push_back(vd);
+		buffers.push_back(default_zero_vb);
+		offsets.push_back(0);
+	}
+	if (p_input_mask & (1ULL << 15)) {
+		RD::VertexAttribute vd;
+		vd.location = 15;
+		vd.offset = 0;
+		vd.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+		vd.stride = 0;
+		attributes.push_back(vd);
+		buffers.push_back(default_zero_vb);
+		offsets.push_back(0);
 	}
 
 	RD *rd = RD::get_singleton();

@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  rigid_gpu_scene_culler.h                                              */
+/*  gpu_scene_culler.h                                              */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -33,13 +33,13 @@
 #include "core/math/projection.h"
 #include "core/math/transform_3d.h"
 #include "core/templates/local_vector.h"
-#include "servers/rendering/renderer_rd/shaders/forward_clustered/rigid_scene_cull.glsl.gen.h"
-#include "servers/rendering/renderer_rd/storage_rd/rigid_gpu_scene_storage.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/gpu_scene_cull.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/gpu_scene_storage.h"
 #include "servers/rendering/rendering_device.h"
 
 namespace RendererSceneRenderImplementation {
 
-class RigidGPUSceneCuller {
+class GPUSceneCuller {
 public:
 	struct ViewCullParams {
 		Projection cam_projection;
@@ -48,6 +48,7 @@ public:
 		float lod_distance_multiplier = 1.0f;
 		float screen_mesh_lod_threshold = 0.0f;
 		int32_t viewport_width = 1;
+		int32_t cull_viewport_width = 1;
 		uint32_t visible_layers = 0xFFFFFFFFu;
 		bool is_orthogonal = false;
 		bool is_shadow = false;
@@ -66,7 +67,7 @@ public:
 	};
 
 	struct CullViewResult {
-		RendererRD::RigidGPUSceneStorage::RigidScene *scene = nullptr;
+		RendererRD::GPUSceneStorage::GPUScene *scene = nullptr;
 		RID transforms_uniform_set;
 		uint32_t prev_slot_offset = 0;
 		RID indirect_cmds_buffer;
@@ -86,11 +87,13 @@ private:
 	struct CullViewUBO {
 		float frustum_planes[6][4];
 		float cam_pos_and_lod_mult[4];
-		float lod_params[4];
+		float lod_params[4];  // x = lod_threshold, y = lod_is_ortho, z = is_shadow, w = dp_max_range
+		float cull_cam_pos[4]; // xyz = cull camera origin, w = 0
+		float cull_params[4];  // x = min_screen_radius_ratio, y = view_is_ortho, z = view_proj_width_mult, w = ortho_min_world_radius
 		uint32_t counts[4];
 		uint32_t limits[4];
 	};
-	static_assert(sizeof(CullViewUBO) == 160);
+	static_assert(sizeof(CullViewUBO) == 192);
 
 	struct ViewBuffers {
 		RID cull_ubo;
@@ -107,7 +110,7 @@ private:
 
 	bool initialized = false;
 	RID transforms_shader;
-	RigidSceneCullShaderRD cull_shader;
+	GpuSceneCullShaderRD cull_shader;
 	RID cull_shader_version;
 	RID cull_pipeline;
 
@@ -118,7 +121,7 @@ private:
 	ViewBuffers *_acquire_view_buffers(uint32_t p_bucket_count, uint32_t p_total_cmd_capacity, uint32_t p_transforms_vec4_count);
 
 public:
-	~RigidGPUSceneCuller();
+	~GPUSceneCuller();
 
 	void initialize(RID p_transforms_shader);
 	void cleanup();

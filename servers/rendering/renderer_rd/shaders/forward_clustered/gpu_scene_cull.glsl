@@ -13,7 +13,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #define BUCKET_FLAG_DRAW_MAIN (1u << 1)
 #define BUCKET_FLAG_DRAW_SHADOW (1u << 2)
 
-struct RigidInstanceGPU {
+struct GPUSceneInstanceGPU {
 	vec4 xform_row0;
 	vec4 xform_row1;
 	vec4 xform_row2;
@@ -31,7 +31,8 @@ struct SurfaceGroupGPU {
 	uint chunk_count;
 	uint valid;
 	uint pad0;
-	vec4 local_bounds;
+	vec4 local_center; // xyz = local OBB center, w = local bounding sphere radius
+	vec4 local_extent; // xyz = local OBB half-extents, w = 0
 };
 
 struct StaticGeometryChunkGPU {
@@ -57,7 +58,7 @@ struct DrawIndexedIndirectCmd {
 };
 
 layout(set = 0, binding = 0, std430) restrict readonly buffer Instances {
-	RigidInstanceGPU instances[];
+	GPUSceneInstanceGPU instances[];
 };
 
 layout(set = 0, binding = 1, std430) restrict readonly buffer SurfaceGroups {
@@ -91,9 +92,11 @@ layout(set = 1, binding = 3, std430) restrict buffer VisCounter {
 layout(set = 2, binding = 0, std140) uniform CullViewUBO {
 	vec4 frustum_planes[6];
 	vec4 cam_pos_and_lod_mult;
-	vec4 lod_params; // x = lod_threshold, y = is_ortho, z = is_shadow, w = dp_max_range
-	uvec4 counts;    // x = instance_hwm, y = surface_group_count, z = bucket_count, w = visible_layers_mask
-	uvec4 limits;    // x = max_visible_instances, y = prev_slot_offset, z = reserved0, w = reserved1
+	vec4 lod_params;   // x = lod_threshold, y = lod_is_ortho, z = is_shadow, w = dp_max_range
+	vec4 cull_cam_pos; // xyz = cull camera origin, w = 0
+	vec4 cull_params;  // x = min_screen_radius_ratio, y = view_is_ortho, z = view_proj_width_mult, w = ortho_min_world_radius
+	uvec4 counts;      // x = instance_hwm, y = surface_group_count, z = bucket_count, w = visible_layers_mask
+	uvec4 limits;      // x = max_visible_instances, y = prev_slot_offset, z = reserved0, w = reserved1
 }
 view;
 
@@ -103,7 +106,7 @@ void main() {
 		return;
 	}
 
-	RigidInstanceGPU inst = instances[i];
+	GPUSceneInstanceGPU inst = instances[i];
 	uint flags = inst.ids.w;
 	bool is_shadow = view.lod_params.z > 0.5;
 
@@ -151,9 +154,17 @@ void main() {
 		return;
 	}
 
+	vec3 c0 = vec3(inst.xform_row0.x, inst.xform_row1.x, inst.xform_row2.x);
+	vec3 c1 = vec3(inst.xform_row0.y, inst.xform_row1.y, inst.xform_row2.y);
+	vec3 c2 = vec3(inst.xform_row0.z, inst.xform_row1.z, inst.xform_row2.z);
+	vec3 t = vec3(inst.xform_row0.w, inst.xform_row1.w, inst.xform_row2.w);
+
+	vec3 obb_center = c0 * sg.local_center.x + c1 * sg.local_center.y + c2 * sg.local_center.z + t;
+	vec3 obb_ext = sg.local_extent.xyz;
 	for (int p = 0; p < 6; p++) {
 		vec4 pl = view.frustum_planes[p];
-		if (dot(pl.xyz, sphere.xyz) - pl.w > sphere.w) {
+		float r = abs(dot(pl.xyz, c0)) * obb_ext.x + abs(dot(pl.xyz, c1)) * obb_ext.y + abs(dot(pl.xyz, c2)) * obb_ext.z;
+		if (dot(pl.xyz, obb_center) - pl.w > r) {
 			return;
 		}
 	}
@@ -164,9 +175,22 @@ void main() {
 		}
 	}
 
-	vec3 c0 = vec3(inst.xform_row0.x, inst.xform_row1.x, inst.xform_row2.x);
-	vec3 c1 = vec3(inst.xform_row0.y, inst.xform_row1.y, inst.xform_row2.y);
-	vec3 c2 = vec3(inst.xform_row0.z, inst.xform_row1.z, inst.xform_row2.z);
+	if (view.cull_params.x > 0.0) {
+		if (view.cull_params.y > 0.5) {
+			if (sphere.w < view.cull_params.w) {
+				return;
+			}
+		} else {
+			float dist_center = length(obb_center - view.cull_cam_pos.xyz);
+			if (dist_center > sphere.w) {
+				float proj_radius_ratio = sphere.w / max(dist_center * view.cull_params.z, 1e-5);
+				if (proj_radius_ratio < view.cull_params.x) {
+					return;
+				}
+			}
+		}
+	}
+
 	float model_scale = max(length(c0), max(length(c1), length(c2)));
 
 	float lod_dist = (view.lod_params.y > 0.5) ? 1.0 : max(length(sphere.xyz - view.cam_pos_and_lod_mult.xyz) - sphere.w, 1e-4);

@@ -619,6 +619,24 @@ void RendererSceneCull::_instance_update_mesh_instance(Instance *p_instance) con
 	}
 }
 
+void RendererSceneCull::refresh_vertex_skinning_instances() {
+	LocalVector<RID> rids = instance_owner.get_owned_list();
+	for (const RID &rid : rids) {
+		Instance *instance = instance_owner.get_or_null(rid);
+		if (instance == nullptr || instance->base_type != RSE::INSTANCE_MESH || !instance->skeleton.is_valid()) {
+			continue;
+		}
+		_instance_update_mesh_instance(instance);
+		if (instance->base_data != nullptr) {
+			InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
+			if (geom->geometry_instance != nullptr) {
+				geom->geometry_instance->set_skeleton(instance->skeleton);
+			}
+		}
+		_instance_queue_update(instance, true, true);
+	}
+}
+
 void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);

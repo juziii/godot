@@ -303,7 +303,7 @@ private:
 			uint32_t blend_shape_count;
 			uint32_t normalized_blend_shapes;
 			uint32_t normal_tangent_stride;
-			uint32_t pad1;
+			uint32_t bone_offset;
 			float skeleton_transform_x[2];
 			float skeleton_transform_y[2];
 
@@ -346,10 +346,35 @@ private:
 		RID uniform_set_3d;
 		RID uniform_set_mi;
 
+		uint32_t palette_offset = 0;
+		uint32_t palette_count = 0;
+		uint32_t palette_curr_slot = 0;
+		uint64_t palette_last_update_frame = 0;
+		bool palette_initialized = false;
+		uint32_t compute_refcount = 0;
+
 		uint64_t version = 1;
 
 		Dependency dependency;
 	};
+
+	struct BonePaletteSpan {
+		uint32_t offset = 0;
+		uint32_t count = 0;
+	};
+
+	bool vertex_skinning_enabled = true;
+	RID global_bone_palette_buffer;
+	RID global_bone_palette_uniform_set;
+	RID global_bone_palette_compute_uniform_set;
+	uint32_t global_bone_palette_half_capacity = 0;
+	uint32_t global_bone_palette_used = 0;
+	LocalVector<BonePaletteSpan> global_bone_palette_free_list;
+
+	void _ensure_global_bone_palette(uint32_t p_needed_half_bones);
+	uint32_t _skeleton_alloc_palette_span(uint32_t p_bones);
+	void _skeleton_free_palette_span(uint32_t p_offset, uint32_t p_count);
+	void _skeleton_ensure_compute_buffer(Skeleton *p_skeleton);
 
 	mutable RID_Owner<Skeleton, true> skeleton_owner;
 
@@ -375,7 +400,9 @@ private:
 	enum AttributeLocation {
 		ATTRIBUTE_LOCATION_PREV_VERTEX = 12,
 		ATTRIBUTE_LOCATION_PREV_NORMAL = 13,
-		ATTRIBUTE_LOCATION_PREV_TANGENT = 14
+		ATTRIBUTE_LOCATION_PREV_TANGENT = 14,
+		ATTRIBUTE_LOCATION_BONES2 = 14,
+		ATTRIBUTE_LOCATION_WEIGHTS2 = 15
 	};
 
 public:
@@ -438,6 +465,16 @@ public:
 	virtual void mesh_debug_usage(List<RenderingServerTypes::MeshInfo> *r_info) override;
 
 	virtual bool mesh_needs_instance(RID p_mesh, bool p_has_skeleton) override;
+
+	_FORCE_INLINE_ bool mesh_has_bone_weights(RID p_mesh) const {
+		Mesh *mesh = mesh_owner.get_or_null(p_mesh);
+		return mesh != nullptr && mesh->has_bone_weights;
+	}
+
+	_FORCE_INLINE_ bool mesh_surface_uses_8_bone_weights(void *p_surface) const {
+		Mesh::Surface *surface = reinterpret_cast<Mesh::Surface *>(p_surface);
+		return (surface->format & RSE::ARRAY_FLAG_USE_8_BONE_WEIGHTS) != 0;
+	}
 
 	_FORCE_INLINE_ const RID *mesh_get_surface_count_and_materials(RID p_mesh, uint32_t &r_surface_count) {
 		Mesh *mesh = mesh_owner.get_or_null(p_mesh);
@@ -980,11 +1017,38 @@ public:
 	virtual Transform2D skeleton_bone_get_transform_2d(RID p_skeleton, int p_bone) const override;
 
 	virtual void skeleton_update_dependency(RID p_skeleton, DependencyTracker *p_instance) override;
+	virtual void skeleton_set_vertex_skinning_enabled(bool p_enabled) override;
+	virtual bool skeleton_is_vertex_skinning_enabled() const override { return vertex_skinning_enabled; }
 
 	void _update_dirty_skeletons();
 
 	_FORCE_INLINE_ bool skeleton_is_valid(RID p_skeleton) {
 		return skeleton_owner.get_or_null(p_skeleton) != nullptr;
+	}
+
+	_FORCE_INLINE_ RID skeleton_get_global_palette_uniform_set(RID p_shader, uint32_t p_set) {
+		if (!global_bone_palette_uniform_set.is_valid()) {
+			RID buf = global_bone_palette_buffer.is_valid() ? global_bone_palette_buffer : default_rd_storage_buffer;
+			Vector<RD::Uniform> uniforms;
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+			u.binding = 0;
+			u.append_id(buf);
+			uniforms.push_back(u);
+			global_bone_palette_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, p_shader, p_set);
+		}
+		return global_bone_palette_uniform_set;
+	}
+
+	_FORCE_INLINE_ uint32_t skeleton_get_global_palette_packed(RID p_skeleton) const {
+		Skeleton *skeleton = skeleton_owner.get_or_null(p_skeleton);
+		if (skeleton == nullptr || skeleton->palette_count == 0 || !skeleton->palette_initialized) {
+			return 0u;
+		}
+		uint32_t curr_slot = skeleton->palette_curr_slot & 1u;
+		uint64_t cur_frame = RSG::rasterizer ? RSG::rasterizer->get_frame_number() : 0;
+		uint32_t prev_slot = (skeleton->palette_last_update_frame == cur_frame) ? (curr_slot ^ 1u) : curr_slot;
+		return (skeleton->palette_offset & 0xFFFFFFu) | (curr_slot << 24) | (prev_slot << 25);
 	}
 
 	_FORCE_INLINE_ RID skeleton_get_3d_uniform_set(RID p_skeleton, RID p_shader, uint32_t p_set) const {
@@ -995,6 +1059,9 @@ public:
 		}
 		if (skeleton->use_2d) {
 			return RID();
+		}
+		if (!skeleton->buffer.is_valid()) {
+			const_cast<MeshStorage *>(this)->_skeleton_ensure_compute_buffer(skeleton);
 		}
 		if (!skeleton->uniform_set_3d.is_valid()) {
 			Vector<RD::Uniform> uniforms;
