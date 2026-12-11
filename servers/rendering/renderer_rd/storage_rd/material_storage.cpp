@@ -748,92 +748,116 @@ bool MaterialStorage::ShaderData::blend_mode_uses_blend_alpha(BlendMode p_mode) 
 ///////////////////////////////////////////////////////////////////////////
 // MaterialStorage::MaterialData
 
+uint32_t MaterialStorage::MaterialData::_get_uniform_byte_size(const ShaderLanguage::ShaderNode::Uniform &p_uniform) {
+	if (p_uniform.array_size > 0) {
+		uint32_t size = ShaderLanguage::get_datatype_size(p_uniform.type) * p_uniform.array_size;
+		int m = (16 * p_uniform.array_size);
+		if ((size % m) != 0U) {
+			size += m - (size % m);
+		}
+		return size;
+	}
+	return ShaderLanguage::get_datatype_size(p_uniform.type);
+}
+
+bool MaterialStorage::MaterialData::_fill_uniform_entry(const StringName &p_name, const ShaderLanguage::ShaderNode::Uniform &p_uniform, const uint32_t *p_uniform_offsets, const HashMap<StringName, Variant> &p_parameters, uint8_t *p_buffer, uint32_t p_buffer_size, bool p_use_linear_color, bool &r_uses_global_buffer, uint32_t *r_offset, uint32_t *r_size) {
+	if (p_uniform.is_texture()) {
+		return false; // texture, does not go here
+	}
+
+	if (p_uniform.scope == ShaderLanguage::ShaderNode::Uniform::SCOPE_INSTANCE) {
+		return false; // instance uniforms don't appear in the buffer
+	}
+
+	if (p_uniform.hint == ShaderLanguage::ShaderNode::Uniform::HINT_SCREEN_TEXTURE ||
+			p_uniform.hint == ShaderLanguage::ShaderNode::Uniform::HINT_NORMAL_ROUGHNESS_TEXTURE ||
+			p_uniform.hint == ShaderLanguage::ShaderNode::Uniform::HINT_DEPTH_TEXTURE) {
+		return false;
+	}
+
+	uint32_t offset = p_uniform_offsets[p_uniform.order];
+
+	if (p_uniform.scope == ShaderLanguage::ShaderNode::Uniform::SCOPE_GLOBAL) {
+		MaterialStorage *material_storage = MaterialStorage::get_singleton();
+		// This is a global variable, get the index to it.
+		GlobalShaderUniforms::Variable *gv = material_storage->global_shader_uniforms.variables.getptr(p_name);
+		uint32_t index = 0;
+		if (gv) {
+			index = gv->buffer_index;
+		} else {
+			WARN_PRINT("Shader uses global parameter '" + p_name + "', but it was removed at some point. Material will not display correctly.");
+		}
+
+		ERR_FAIL_COND_V(offset + sizeof(uint32_t) > p_buffer_size, false);
+		uint32_t *intptr = (uint32_t *)&p_buffer[offset];
+		*intptr = index;
+		r_uses_global_buffer = true;
+		if (r_offset) {
+			*r_offset = offset;
+		}
+		if (r_size) {
+			*r_size = sizeof(uint32_t);
+		}
+		return true;
+	}
+
+	// Regular uniform.
+	uint32_t size = _get_uniform_byte_size(p_uniform);
+#ifdef DEBUG_ENABLED
+	ERR_FAIL_COND_V(offset + size > p_buffer_size, false);
+#else
+	if (offset + size > p_buffer_size) {
+		return false;
+	}
+#endif
+	uint8_t *data = &p_buffer[offset];
+	HashMap<StringName, Variant>::ConstIterator V = p_parameters.find(p_name);
+
+	if (V) {
+		// User provided.
+		if (p_uniform.hint == ShaderLanguage::ShaderNode::Uniform::HINT_COLOR_CONVERSION_DISABLED) {
+			_fill_std140_variant_ubo_value(p_uniform.type, p_uniform.array_size, V->value, data, false);
+		} else {
+			_fill_std140_variant_ubo_value(p_uniform.type, p_uniform.array_size, V->value, data, p_use_linear_color);
+		}
+	} else if (p_uniform.default_value.size()) {
+		// Default value.
+		_fill_std140_ubo_value(p_uniform.type, p_uniform.default_value, data, p_uniform.hint == ShaderLanguage::ShaderNode::Uniform::HINT_SOURCE_COLOR && p_use_linear_color);
+	} else {
+		// Zero because it was not provided.
+		if ((p_uniform.type == ShaderLanguage::TYPE_VEC3 || p_uniform.type == ShaderLanguage::TYPE_VEC4) && p_uniform.hint == ShaderLanguage::ShaderNode::Uniform::HINT_SOURCE_COLOR) {
+			// Colors must be set as black, with alpha as 1.0.
+			_fill_std140_variant_ubo_value(p_uniform.type, p_uniform.array_size, Color(0, 0, 0, 1), data, p_use_linear_color);
+		} else if ((p_uniform.type == ShaderLanguage::TYPE_VEC3 || p_uniform.type == ShaderLanguage::TYPE_VEC4) && p_uniform.hint == ShaderLanguage::ShaderNode::Uniform::HINT_COLOR_CONVERSION_DISABLED) {
+			_fill_std140_variant_ubo_value(p_uniform.type, p_uniform.array_size, Color(0, 0, 0, 1), data, false);
+		} else if (p_uniform.type == ShaderLanguage::TYPE_MAT2) {
+			// Mat uniforms are identity matrix by default.
+			_fill_std140_variant_ubo_value(p_uniform.type, p_uniform.array_size, Transform2D(), data, false);
+		} else if (p_uniform.type == ShaderLanguage::TYPE_MAT3) {
+			_fill_std140_variant_ubo_value(p_uniform.type, p_uniform.array_size, Basis(), data, false);
+		} else if (p_uniform.type == ShaderLanguage::TYPE_MAT4) {
+			_fill_std140_variant_ubo_value(p_uniform.type, p_uniform.array_size, Projection(), data, false);
+		} else {
+			// Else just zero it out.
+			_fill_std140_ubo_empty(p_uniform.type, p_uniform.array_size, data);
+		}
+	}
+
+	if (r_offset) {
+		*r_offset = offset;
+	}
+	if (r_size) {
+		*r_size = size;
+	}
+	return true;
+}
+
 void MaterialStorage::MaterialData::update_uniform_buffer(const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const HashMap<StringName, Variant> &p_parameters, uint8_t *p_buffer, uint32_t p_buffer_size, bool p_use_linear_color) {
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	bool uses_global_buffer = false;
 
 	for (const KeyValue<StringName, ShaderLanguage::ShaderNode::Uniform> &E : p_uniforms) {
-		if (E.value.is_texture()) {
-			continue; // texture, does not go here
-		}
-
-		if (E.value.scope == ShaderLanguage::ShaderNode::Uniform::SCOPE_INSTANCE) {
-			continue; //instance uniforms don't appear in the buffer
-		}
-
-		if (E.value.hint == ShaderLanguage::ShaderNode::Uniform::HINT_SCREEN_TEXTURE ||
-				E.value.hint == ShaderLanguage::ShaderNode::Uniform::HINT_NORMAL_ROUGHNESS_TEXTURE ||
-				E.value.hint == ShaderLanguage::ShaderNode::Uniform::HINT_DEPTH_TEXTURE) {
-			continue;
-		}
-
-		if (E.value.scope == ShaderLanguage::ShaderNode::Uniform::SCOPE_GLOBAL) {
-			//this is a global variable, get the index to it
-			GlobalShaderUniforms::Variable *gv = material_storage->global_shader_uniforms.variables.getptr(E.key);
-			uint32_t index = 0;
-			if (gv) {
-				index = gv->buffer_index;
-			} else {
-				WARN_PRINT("Shader uses global parameter '" + E.key + "', but it was removed at some point. Material will not display correctly.");
-			}
-
-			uint32_t offset = p_uniform_offsets[E.value.order];
-			uint32_t *intptr = (uint32_t *)&p_buffer[offset];
-			*intptr = index;
-			uses_global_buffer = true;
-			continue;
-		}
-
-		//regular uniform
-		uint32_t offset = p_uniform_offsets[E.value.order];
-#ifdef DEBUG_ENABLED
-		uint32_t size = 0U;
-		// The following code enforces a 16-byte alignment of uniform arrays.
-		if (E.value.array_size > 0) {
-			size = ShaderLanguage::get_datatype_size(E.value.type) * E.value.array_size;
-			int m = (16 * E.value.array_size);
-			if ((size % m) != 0U) {
-				size += m - (size % m);
-			}
-		} else {
-			size = ShaderLanguage::get_datatype_size(E.value.type);
-		}
-		ERR_CONTINUE(offset + size > p_buffer_size);
-#endif
-		uint8_t *data = &p_buffer[offset];
-		HashMap<StringName, Variant>::ConstIterator V = p_parameters.find(E.key);
-
-		if (V) {
-			//user provided
-			if (E.value.hint == ShaderLanguage::ShaderNode::Uniform::HINT_COLOR_CONVERSION_DISABLED) {
-				_fill_std140_variant_ubo_value(E.value.type, E.value.array_size, V->value, data, false);
-			} else {
-				_fill_std140_variant_ubo_value(E.value.type, E.value.array_size, V->value, data, p_use_linear_color);
-			}
-
-		} else if (E.value.default_value.size()) {
-			//default value
-			_fill_std140_ubo_value(E.value.type, E.value.default_value, data, E.value.hint == ShaderLanguage::ShaderNode::Uniform::HINT_SOURCE_COLOR && p_use_linear_color);
-			//value=E.value.default_value;
-		} else {
-			//zero because it was not provided
-			if ((E.value.type == ShaderLanguage::TYPE_VEC3 || E.value.type == ShaderLanguage::TYPE_VEC4) && E.value.hint == ShaderLanguage::ShaderNode::Uniform::HINT_SOURCE_COLOR) {
-				//colors must be set as black, with alpha as 1.0
-				_fill_std140_variant_ubo_value(E.value.type, E.value.array_size, Color(0, 0, 0, 1), data, p_use_linear_color);
-			} else if ((E.value.type == ShaderLanguage::TYPE_VEC3 || E.value.type == ShaderLanguage::TYPE_VEC4) && E.value.hint == ShaderLanguage::ShaderNode::Uniform::HINT_COLOR_CONVERSION_DISABLED) {
-				_fill_std140_variant_ubo_value(E.value.type, E.value.array_size, Color(0, 0, 0, 1), data, false);
-			} else if (E.value.type == ShaderLanguage::TYPE_MAT2) {
-				// mat uniforms are identity matrix by default.
-				_fill_std140_variant_ubo_value(E.value.type, E.value.array_size, Transform2D(), data, false);
-			} else if (E.value.type == ShaderLanguage::TYPE_MAT3) {
-				_fill_std140_variant_ubo_value(E.value.type, E.value.array_size, Basis(), data, false);
-			} else if (E.value.type == ShaderLanguage::TYPE_MAT4) {
-				_fill_std140_variant_ubo_value(E.value.type, E.value.array_size, Projection(), data, false);
-			} else {
-				//else just zero it out
-				_fill_std140_ubo_empty(E.value.type, E.value.array_size, data);
-			}
-		}
+		_fill_uniform_entry(E.key, E.value, p_uniform_offsets, p_parameters, p_buffer, p_buffer_size, p_use_linear_color, uses_global_buffer);
 	}
 
 	if (uses_global_buffer != (global_buffer_E != nullptr)) {
@@ -844,6 +868,67 @@ void MaterialStorage::MaterialData::update_uniform_buffer(const HashMap<StringNa
 			global_buffer_E = nullptr;
 		}
 	}
+}
+
+void MaterialStorage::MaterialData::update_uniform_buffer_incremental(const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const HashMap<StringName, Variant> &p_parameters, uint8_t *p_buffer, uint32_t p_buffer_size, RID p_rd_buffer, bool p_use_linear_color, const LocalVector<StringName> &p_dirty_params, bool p_update_storage_lane_count, uint32_t p_storage_lane_count) {
+	struct DirtyRange {
+		uint32_t start;
+		uint32_t end;
+	};
+
+	DirtyRange ranges[Material::MAX_DIRTY_UNIFORM_PARAMS + 1];
+	uint32_t range_count = 0;
+	bool unused_global_flag = false;
+
+	for (uint32_t i = 0; i < p_dirty_params.size(); i++) {
+		HashMap<StringName, ShaderLanguage::ShaderNode::Uniform>::ConstIterator U = p_uniforms.find(p_dirty_params[i]);
+		if (!U || U->value.scope == ShaderLanguage::ShaderNode::Uniform::SCOPE_GLOBAL) {
+			continue;
+		}
+		uint32_t offset = 0;
+		uint32_t size = 0;
+		if (_fill_uniform_entry(U->key, U->value, p_uniform_offsets, p_parameters, p_buffer, p_buffer_size, p_use_linear_color, unused_global_flag, &offset, &size) && size > 0) {
+			uint32_t end = MIN(offset + size, p_buffer_size);
+			if (end > offset && range_count < Material::MAX_DIRTY_UNIFORM_PARAMS) {
+				ranges[range_count++] = { offset, end };
+			}
+		}
+	}
+
+	if (p_update_storage_lane_count && p_buffer_size >= 16) {
+		uint32_t slot_offset = p_buffer_size - 16;
+		memcpy(p_buffer + slot_offset, &p_storage_lane_count, sizeof(p_storage_lane_count));
+		ranges[range_count++] = { slot_offset, p_buffer_size };
+	}
+
+	if (range_count == 0) {
+		return;
+	}
+
+	// Insertion sort by start offset and coalesce ranges separated by at most 64 bytes.
+	for (uint32_t i = 1; i < range_count; i++) {
+		DirtyRange key = ranges[i];
+		uint32_t j = i;
+		while (j > 0 && ranges[j - 1].start > key.start) {
+			ranges[j] = ranges[j - 1];
+			j--;
+		}
+		ranges[j] = key;
+	}
+
+	constexpr uint32_t COALESCE_GAP_BYTES = 64;
+	uint32_t cur_start = ranges[0].start;
+	uint32_t cur_end = ranges[0].end;
+	for (uint32_t i = 1; i < range_count; i++) {
+		if (ranges[i].start <= cur_end + COALESCE_GAP_BYTES) {
+			cur_end = MAX(cur_end, ranges[i].end);
+		} else {
+			RD::get_singleton()->buffer_update(p_rd_buffer, cur_start, cur_end - cur_start, p_buffer + cur_start);
+			cur_start = ranges[i].start;
+			cur_end = ranges[i].end;
+		}
+	}
+	RD::get_singleton()->buffer_update(p_rd_buffer, cur_start, cur_end - cur_start, p_buffer + cur_start);
 }
 
 MaterialStorage::MaterialData::~MaterialData() {
@@ -1183,8 +1268,10 @@ void MaterialStorage::MaterialData::free_parameters_uniform_set(RID p_uniform_se
 }
 
 bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty, const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const Vector<ShaderCompiler::GeneratedCode::Texture> &p_texture_uniforms, const HashMap<StringName, HashMap<int, RID>> &p_default_texture_params, uint32_t p_ubo_size, RID &uniform_set, RID p_shader, uint32_t p_shader_uniform_set, bool p_use_linear_color, bool p_3d_material, RID p_storage_buffer, uint32_t p_storage_lane_count) {
+	bool buffer_recreated = false;
 	if ((uint32_t)ubo_data[p_use_linear_color].size() != p_ubo_size) {
 		p_uniform_dirty = true;
+		buffer_recreated = true;
 		if (uniform_buffer[p_use_linear_color].is_valid()) {
 			RD::get_singleton()->free_rid(uniform_buffer[p_use_linear_color]);
 			uniform_buffer[p_use_linear_color] = RID();
@@ -1207,14 +1294,20 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 	//check whether buffer changed
 	if ((p_uniform_dirty || (p_storage_buffer.is_valid() && p_textures_dirty)) && ubo_data[p_use_linear_color].size()) {
 		uint8_t *data = ubo_data[p_use_linear_color].ptrw();
-		if (p_uniform_dirty) {
-			update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, data, p_ubo_size, p_use_linear_color);
+		if (!buffer_recreated && (!p_uniform_dirty || dirty_uniform_params != nullptr)) {
+			static const LocalVector<StringName> empty_dirty_params;
+			const LocalVector<StringName> &dirty_params = (p_uniform_dirty && dirty_uniform_params) ? *dirty_uniform_params : empty_dirty_params;
+			update_uniform_buffer_incremental(p_uniforms, p_uniform_offsets, p_parameters, data, p_ubo_size, uniform_buffer[p_use_linear_color], p_use_linear_color, dirty_params, p_storage_buffer.is_valid() && p_textures_dirty, p_storage_lane_count);
+		} else {
+			if (p_uniform_dirty) {
+				update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, data, p_ubo_size, p_use_linear_color);
+			}
+			if (p_storage_buffer.is_valid()) {
+				// The storage descriptor's lane count occupies the last std140 slot.
+				memcpy(data + p_ubo_size - 16, &p_storage_lane_count, sizeof(p_storage_lane_count));
+			}
+			RD::get_singleton()->buffer_update(uniform_buffer[p_use_linear_color], 0, ubo_data[p_use_linear_color].size(), ubo_data[p_use_linear_color].ptrw());
 		}
-		if (p_storage_buffer.is_valid()) {
-			// The storage descriptor's lane count occupies the last std140 slot.
-			memcpy(data + p_ubo_size - 16, &p_storage_lane_count, sizeof(p_storage_lane_count));
-		}
-		RD::get_singleton()->buffer_update(uniform_buffer[p_use_linear_color], 0, ubo_data[p_use_linear_color].size(), ubo_data[p_use_linear_color].ptrw());
 	}
 
 	uint32_t tex_uniform_count = 0U;
@@ -2540,10 +2633,23 @@ void MaterialStorage::_material_uniform_set_erased(void *p_material) {
 	}
 }
 
-void MaterialStorage::_material_queue_update(Material *material, bool p_uniform, bool p_texture) {
+void MaterialStorage::_material_queue_update(Material *material, bool p_uniform, bool p_texture, const StringName &p_dirty_param) {
 	MutexLock lock(material_update_list_mutex);
 	material->uniform_dirty = material->uniform_dirty || p_uniform;
 	material->texture_dirty = material->texture_dirty || p_texture;
+	if (p_uniform) {
+		if (p_dirty_param == StringName() || material->full_uniform_dirty) {
+			material->full_uniform_dirty = true;
+			material->dirty_uniform_params.clear();
+		} else if (material->dirty_uniform_params.find(p_dirty_param) == -1) {
+			if (material->dirty_uniform_params.size() < Material::MAX_DIRTY_UNIFORM_PARAMS) {
+				material->dirty_uniform_params.push_back(p_dirty_param);
+			} else {
+				material->full_uniform_dirty = true;
+				material->dirty_uniform_params.clear();
+			}
+		}
+	}
 
 	if (material->update_element.in_list()) {
 		return;
@@ -2569,10 +2675,16 @@ void MaterialStorage::_update_queued_materials() {
 		bool uniforms_changed = false;
 
 		if (material->data) {
+			material->data->dirty_uniform_params = (material->uniform_dirty && !material->full_uniform_dirty && !material->dirty_uniform_params.is_empty())
+					? &material->dirty_uniform_params
+					: nullptr;
 			uniforms_changed = material->data->update_parameters(material->params, material->uniform_dirty, material->texture_dirty);
+			material->data->dirty_uniform_params = nullptr;
 		}
 		material->texture_dirty = false;
 		material->uniform_dirty = false;
+		material->full_uniform_dirty = false;
+		material->dirty_uniform_params.clear();
 
 		if (uniforms_changed) {
 			//some implementations such as 3D renderer cache the material uniform set, so update is required
@@ -2712,7 +2824,12 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 	ERR_FAIL_NULL(material);
 
 	const Variant *previous = material->params.getptr(p_param);
-	const bool changed = previous ? *previous != p_value : p_value.get_type() != Variant::NIL;
+	const bool may_alias_mutable = p_value.get_type() == Variant::ARRAY || p_value.get_type() == Variant::DICTIONARY;
+	const bool changed = may_alias_mutable || (previous ? *previous != p_value : p_value.get_type() != Variant::NIL);
+	if (!changed) {
+		return;
+	}
+
 	if (p_value.get_type() == Variant::NIL) {
 		material->params.erase(p_param);
 	} else {
@@ -2720,13 +2837,12 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 		material->params[p_param] = p_value;
 	}
 
-	if (changed) {
-		_material_rt_invalidate(material);
-	}
+	_material_rt_invalidate(material);
 
 	if (material->shader && material->shader->data) { //shader is valid
 		bool is_texture = material->shader->data->is_parameter_texture(p_param);
-		_material_queue_update(material, !is_texture, is_texture || p_param == SNAME("material_storage_buffer"));
+		bool is_storage_buffer = p_param == SNAME("material_storage_buffer");
+		_material_queue_update(material, !is_texture && !is_storage_buffer, is_texture || is_storage_buffer, (!is_texture && !is_storage_buffer) ? p_param : StringName());
 	} else {
 		_material_queue_update(material, true, true);
 	}

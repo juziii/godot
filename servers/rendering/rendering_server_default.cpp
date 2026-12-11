@@ -321,6 +321,13 @@ void RenderingServerDefault::finish() {
 			server_task_id = WorkerThreadPool::INVALID_TASK_ID;
 		}
 		server_thread = Thread::MAIN_ID;
+#ifdef RD_ENABLED
+		RenderingDevice *rd = RenderingDevice::get_singleton();
+		if (rd) {
+			// Return RD ownership to the main thread before RenderingDevice::finalize() runs on exit.
+			rd->make_current();
+		}
+#endif // RD_ENABLED
 	} else {
 		_finish();
 	}

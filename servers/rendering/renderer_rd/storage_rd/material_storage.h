@@ -98,7 +98,10 @@ public:
 
 	struct MaterialData {
 		Vector<RendererRD::TextureStorage::RenderTarget *> render_target_cache;
+		static uint32_t _get_uniform_byte_size(const ShaderLanguage::ShaderNode::Uniform &p_uniform);
+		bool _fill_uniform_entry(const StringName &p_name, const ShaderLanguage::ShaderNode::Uniform &p_uniform, const uint32_t *p_uniform_offsets, const HashMap<StringName, Variant> &p_parameters, uint8_t *p_buffer, uint32_t p_buffer_size, bool p_use_linear_color, bool &r_uses_global_buffer, uint32_t *r_offset = nullptr, uint32_t *r_size = nullptr);
 		void update_uniform_buffer(const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const HashMap<StringName, Variant> &p_parameters, uint8_t *p_buffer, uint32_t p_buffer_size, bool p_use_linear_color);
+		void update_uniform_buffer_incremental(const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const HashMap<StringName, Variant> &p_parameters, uint8_t *p_buffer, uint32_t p_buffer_size, RID p_rd_buffer, bool p_use_linear_color, const LocalVector<StringName> &p_dirty_params, bool p_update_storage_lane_count, uint32_t p_storage_lane_count);
 		void update_textures(const HashMap<StringName, Variant> &p_parameters, const HashMap<StringName, HashMap<int, RID>> &p_default_textures, const Vector<ShaderCompiler::GeneratedCode::Texture> &p_texture_uniforms, RID *p_textures, bool p_use_linear_color, bool p_3d_material);
 		void set_as_used();
 		RID get_default_texture_id(ShaderLanguage::DataType p_type, ShaderLanguage::ShaderNode::Uniform::Hint p_hint);
@@ -126,6 +129,7 @@ public:
 		Vector<uint8_t> ubo_data[2]; // 0: linear buffer; 1: sRGB buffer.
 		RID uniform_buffer[2]; // 0: linear buffer; 1: sRGB buffer.
 		Vector<RID> texture_cache;
+		const LocalVector<StringName> *dirty_uniform_params = nullptr;
 	};
 
 	struct Samplers {
@@ -312,8 +316,11 @@ private:
 		//shortcut to shader data and type
 		ShaderType shader_type = SHADER_TYPE_MAX;
 		uint32_t shader_id = 0;
+		static constexpr uint32_t MAX_DIRTY_UNIFORM_PARAMS = 16;
 		bool uniform_dirty = false;
 		bool texture_dirty = false;
+		bool full_uniform_dirty = false;
+		LocalVector<StringName> dirty_uniform_params;
 		HashMap<StringName, Variant> params;
 		int32_t priority = 0;
 		RID next_pass;
@@ -515,7 +522,7 @@ public:
 
 	bool owns_material(RID p_rid) { return material_owner.owns(p_rid); }
 
-	void _material_queue_update(Material *material, bool p_uniform, bool p_texture);
+	void _material_queue_update(Material *material, bool p_uniform, bool p_texture, const StringName &p_dirty_param = StringName());
 	void _update_queued_materials();
 
 	virtual RID material_allocate() override;
