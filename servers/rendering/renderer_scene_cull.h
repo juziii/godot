@@ -528,6 +528,17 @@ public:
 				case Dependency::DEPENDENCY_CHANGED_LIGHT: {
 					singleton->_instance_queue_update(instance, true, true);
 				} break;
+				case Dependency::DEPENDENCY_CHANGED_PARTICLES_UPDATED: {
+					if (instance->base_type == RSE::INSTANCE_PARTICLES && instance->base_data != nullptr) {
+						InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
+						if (geom->can_cast_shadows) {
+							for (const Instance *E : geom->lights) {
+								InstanceLightData *light = static_cast<InstanceLightData *>(E->base_data);
+								light->make_shadow_dirty();
+							}
+						}
+					}
+				} break;
 				case Dependency::DEPENDENCY_CHANGED_REFLECTION_PROBE:
 				case Dependency::DEPENDENCY_CHANGED_LIGHT_SOFT_SHADOW_AND_PROJECTOR:
 				case Dependency::DEPENDENCY_CHANGED_CULL_MASK: {

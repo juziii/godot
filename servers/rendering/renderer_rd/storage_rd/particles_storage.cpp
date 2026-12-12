@@ -396,6 +396,9 @@ void ParticlesStorage::particles_set_randomness_ratio(RID p_particles, real_t p_
 void ParticlesStorage::particles_set_custom_aabb(RID p_particles, const AABB &p_aabb) {
 	Particles *particles = particles_owner.get_or_null(p_particles);
 	ERR_FAIL_NULL(particles);
+	if (particles->custom_aabb == p_aabb) {
+		return;
+	}
 	particles->custom_aabb = p_aabb;
 	particles->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
 }
@@ -1473,6 +1476,8 @@ void ParticlesStorage::update_particles() {
 
 		if (particles->inactive && !particles->emitting) {
 			//go next
+			particles->request_process_time = 0.0;
+			particles->request_process_time_residual = 0.0;
 			continue;
 		}
 		if (particles->emitting) {
@@ -1502,6 +1507,7 @@ void ParticlesStorage::update_particles() {
 		} else if (particles->trails_enabled && particles->trail_bind_poses.size() > 1) {
 			fixed_fps = screen_hz;
 		}
+		bool trail_poses_updated = false;
 		{
 			//update trails
 			int history_size = 1;
@@ -1562,7 +1568,15 @@ void ParticlesStorage::update_particles() {
 				}
 
 				RD::get_singleton()->buffer_update(particles->trail_bind_pose_buffer, 0, particles->trail_bind_poses.size() * 16 * sizeof(float), particles_shader.pose_update_buffer.ptr());
+				particles->trail_bind_poses_dirty = false;
+				trail_poses_updated = true;
 			}
+		}
+
+		bool processed = false;
+		const bool has_pending_emit = (particles->emission_buffer != nullptr && particles->emission_buffer->particle_count > 0) || particles->force_sub_emit;
+		if (has_pending_emit) {
+			particles->inactive_time = 0.0;
 		}
 
 		float todo = particles->clear ? particles->pre_process_time : 0;
@@ -1577,6 +1591,8 @@ void ParticlesStorage::update_particles() {
 				frame_time = 1.0 / 30.0;
 			}
 
+			const real_t requested_emit = particles->request_process_time;
+			const real_t requested_residual = particles->request_process_time_residual;
 			float tmp_scale = particles->speed_scale;
 			// We need this otherwise the speed scale of the particle system influences the TODO.
 			particles->speed_scale = 1.0;
@@ -1584,23 +1600,28 @@ void ParticlesStorage::update_particles() {
 				todo = particles->pre_process_time;
 				while (todo > 0.0) {
 					_particles_process(particles, frame_time > todo ? todo : frame_time);
+					processed = true;
 					todo -= frame_time;
 				}
 			}
-			if (particles->request_process_time > 0.0) {
-				todo = particles->request_process_time;
+			if (requested_emit > 0.0) {
+				particles->inactive_time = 0.0;
+				todo = requested_emit;
 				while (todo > 0.0) {
 					_particles_process(particles, frame_time > todo ? todo : frame_time);
+					processed = true;
 					todo -= frame_time;
 				}
 			}
-			if (particles->request_process_time_residual > 0.0) {
+			if (requested_residual > 0.0) {
 				particles->emitting = false;
-				todo = particles->request_process_time_residual;
+				todo = requested_residual;
 				while (todo > 0.0) {
 					_particles_process(particles, frame_time > todo ? todo : frame_time);
+					processed = true;
 					todo -= frame_time;
 				}
+				particles->inactive_time += requested_residual;
 			}
 			particles->speed_scale = tmp_scale;
 		}
@@ -1621,15 +1642,34 @@ void ParticlesStorage::update_particles() {
 
 			while (todo >= frame_time || particles->clear) {
 				_particles_process(particles, frame_time);
+				processed = true;
 				todo -= frame_time;
 			}
 
 			particles->frame_remainder = todo;
 		} else {
-			_particles_process(particles, RendererCompositorRD::get_singleton()->get_frame_delta_time() * time_scale);
+			const double frame_delta = RendererCompositorRD::get_singleton()->get_frame_delta_time() * time_scale;
+			if (frame_delta > 0.0 || particles->clear || has_pending_emit) {
+				_particles_process(particles, frame_delta);
+				processed = true;
+			}
 		}
 		// Ensure that memory is initialized (the code above should ensure that _particles_process is always called at least once upon clearing).
 		DEV_ASSERT(!particles->clear);
+
+		const bool needs_copy = processed ||
+				(fixed_fps > 0 && particles->interpolate && time_scale > 0.0) ||
+				(particles->mode == RSE::PARTICLES_MODE_2D && !particles->use_local_coords) ||
+				trail_poses_updated;
+
+		if (!needs_copy) {
+			particles->instance_motion_vectors_previous_offset = particles->instance_motion_vectors_current_offset;
+			particles->instance_motion_vectors_last_change = frame;
+			if (!particles->emitting && !has_pending_emit && particles->inactive_time > particles->lifetime * 1.2) {
+				particles->inactive = true;
+			}
+			continue;
+		}
 
 		int total_amount = particles->amount;
 		if (particles->trails_enabled && particles->trail_bind_poses.size() > 1) {
@@ -1724,7 +1764,11 @@ void ParticlesStorage::update_particles() {
 			RD::get_singleton()->compute_list_end();
 		}
 
-		particles->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
+		if (!particles->emitting && !has_pending_emit && particles->inactive_time > particles->lifetime * 1.2) {
+			particles->inactive = true;
+		}
+
+		particles->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_PARTICLES_UPDATED);
 	}
 }
 
