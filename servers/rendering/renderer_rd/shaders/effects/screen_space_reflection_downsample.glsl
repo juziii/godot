@@ -33,25 +33,28 @@ void main() {
 		return;
 	}
 
-	ivec2 sample_pos = pixel_pos * 2 + ivec2(0, 0);
+	int sample_step = params.pad.x > 1 ? params.pad.x : 2;
+	int half_step = sample_step >> 1;
+	ivec2 tex_size = textureSize(source_depth, 0);
+	ivec2 sample_pos = min(pixel_pos * sample_step + ivec2(0, 0), tex_size - 1);
 	float depth = texelFetch(source_depth, sample_pos, 0).x;
 
-	get_sample(pixel_pos * 2 + ivec2(1, 0), depth, sample_pos);
-	get_sample(pixel_pos * 2 + ivec2(0, 1), depth, sample_pos);
-	get_sample(pixel_pos * 2 + ivec2(1, 1), depth, sample_pos);
+	get_sample(min(pixel_pos * sample_step + ivec2(half_step, 0), tex_size - 1), depth, sample_pos);
+	get_sample(min(pixel_pos * sample_step + ivec2(0, half_step), tex_size - 1), depth, sample_pos);
+	get_sample(min(pixel_pos * sample_step + ivec2(half_step, half_step), tex_size - 1), depth, sample_pos);
 
 #ifdef MODE_ODD_WIDTH
-	get_sample(pixel_pos * 2 + ivec2(2, 0), depth, sample_pos);
-	get_sample(pixel_pos * 2 + ivec2(2, 1), depth, sample_pos);
+	get_sample(min(pixel_pos * sample_step + ivec2(sample_step, 0), tex_size - 1), depth, sample_pos);
+	get_sample(min(pixel_pos * sample_step + ivec2(sample_step, half_step), tex_size - 1), depth, sample_pos);
 #endif
 
 #ifdef MODE_ODD_HEIGHT
-	get_sample(pixel_pos * 2 + ivec2(0, 2), depth, sample_pos);
-	get_sample(pixel_pos * 2 + ivec2(1, 2), depth, sample_pos);
+	get_sample(min(pixel_pos * sample_step + ivec2(0, sample_step), tex_size - 1), depth, sample_pos);
+	get_sample(min(pixel_pos * sample_step + ivec2(half_step, sample_step), tex_size - 1), depth, sample_pos);
 #endif
 
 #if defined(MODE_ODD_WIDTH) && defined(MODE_ODD_HEIGHT)
-	get_sample(pixel_pos * 2 + ivec2(2, 2), depth, sample_pos);
+	get_sample(min(pixel_pos * sample_step + ivec2(sample_step, sample_step), tex_size - 1), depth, sample_pos);
 #endif
 
 	imageStore(dest_depth, pixel_pos, vec4(depth, 0.0, 0.0, 0.0));

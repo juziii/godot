@@ -105,6 +105,7 @@ public:
 		int buffer_height;
 		int half_buffer_width;
 		int half_buffer_height;
+		Size2i final_size;
 	};
 
 	struct SSILSettings {
@@ -149,7 +150,9 @@ public:
 
 	struct SSRRenderBuffers {
 		Size2i size;
+		Size2i resolve_size;
 		uint32_t mipmaps = 1;
+		uint32_t divisor = 1;
 		bool half_size = false;
 	};
 
@@ -168,6 +171,7 @@ public:
 	struct SSCSRenderBuffers {
 		Size2i size;
 		uint32_t light_count = 0;
+		int divisor = 1;
 	};
 
 	struct SSCSSettings {

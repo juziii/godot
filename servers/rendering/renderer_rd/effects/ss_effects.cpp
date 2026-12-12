@@ -389,13 +389,36 @@ SSEffects::SSEffects() {
 	}
 }
 
+static uint32_t resolve_ssr_divisor(bool p_ssr_half_size, const Size2i &p_internal_size) {
+	int mode = int(GLOBAL_GET("rendering/environment/screen_space_reflection/resolution_divisor"));
+	switch (mode) {
+		case 1:
+			return 1;
+		case 2:
+			return 2;
+		case 3:
+			return 4;
+		default:
+			if (!p_ssr_half_size) {
+				return 1;
+			}
+			return MAX(p_internal_size.x, p_internal_size.y) >= 2560 ? 4 : 2;
+	}
+}
+
 bool SSEffects::allocate_last_frame_buffer(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_ssil, bool p_use_ssr) {
 	Size2i last_frame_size = p_render_buffers->get_internal_size();
 	uint32_t mipmaps = 1;
 	uint32_t view_count = p_render_buffers->get_view_count();
 
-	if (!p_use_ssil && p_use_ssr && ssr_half_size) {
-		last_frame_size /= 2;
+	if (!p_use_ssil && p_use_ssr) {
+		uint32_t ssr_div = resolve_ssr_divisor(ssr_half_size, last_frame_size);
+		if (ssr_div == 4) {
+			last_frame_size /= 2;
+			mipmaps = 2;
+		} else if (ssr_div == 2) {
+			last_frame_size /= 2;
+		}
 	}
 
 	if (p_use_ssil) {
@@ -763,11 +786,17 @@ void SSEffects::gather_ssil(RD::ComputeListID p_compute_list, const RID *p_ssil_
 }
 
 void SSEffects::ssil_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, SSILRenderBuffers &p_ssil_buffers, const SSILSettings &p_settings) {
-	if (p_ssil_buffers.half_size != ssil_half_size) {
+	Size2i final_size = p_settings.full_screen_size;
+	int ssil_half_final = int(GLOBAL_GET("rendering/environment/ssil/half_size_final"));
+	if (ssil_half_size && (ssil_half_final == 2 || (ssil_half_final == 1 && MAX(p_settings.full_screen_size.x, p_settings.full_screen_size.y) >= 2560))) {
+		final_size = Size2i((p_settings.full_screen_size.x + 1) / 2, (p_settings.full_screen_size.y + 1) / 2);
+	}
+	if (p_ssil_buffers.half_size != ssil_half_size || p_ssil_buffers.final_size != final_size) {
 		p_render_buffers->clear_context(RB_SCOPE_SSIL);
 	}
 
 	p_ssil_buffers.half_size = ssil_half_size;
+	p_ssil_buffers.final_size = final_size;
 	if (p_ssil_buffers.half_size) {
 		p_ssil_buffers.buffer_width = (p_settings.full_screen_size.x + 3) / 4;
 		p_ssil_buffers.buffer_height = (p_settings.full_screen_size.y + 3) / 4;
@@ -789,7 +818,7 @@ void SSEffects::ssil_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers
 	// or when our viewport gets destroyed.
 
 	if (!p_render_buffers->has_texture(RB_SCOPE_SSIL, RB_FINAL)) { // We don't strictly have to check if it exists but we only want to clear it when we create it...
-		RID final = p_render_buffers->create_texture(RB_SCOPE_SSIL, RB_FINAL, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
+		RID final = p_render_buffers->create_texture(RB_SCOPE_SSIL, RB_FINAL, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, final_size);
 		RD::get_singleton()->texture_clear(final, Color(0, 0, 0, 0), 0, 1, 0, view_count);
 	}
 
@@ -1080,10 +1109,14 @@ void SSEffects::screen_space_indirect_lighting(Ref<RenderSceneBuffersRD> p_rende
 
 	{
 		RD::get_singleton()->draw_command_begin_label("Interleave Buffers");
+		const Size2i interleave_size = p_ssil_buffers.final_size.x > 0 && p_ssil_buffers.final_size.y > 0
+				? p_ssil_buffers.final_size
+				: p_settings.full_screen_size;
+		const bool scaled_final = interleave_size != p_settings.full_screen_size;
 		ssil.interleave_push_constant.inv_sharpness = 1.0 - p_settings.sharpness;
-		ssil.interleave_push_constant.pixel_size[0] = 1.0 / p_settings.full_screen_size.x;
-		ssil.interleave_push_constant.pixel_size[1] = 1.0 / p_settings.full_screen_size.y;
-		ssil.interleave_push_constant.size_modifier = uint32_t(ssil_half_size ? 4 : 2);
+		ssil.interleave_push_constant.pixel_size[0] = 1.0 / interleave_size.x;
+		ssil.interleave_push_constant.pixel_size[1] = 1.0 / interleave_size.y;
+		ssil.interleave_push_constant.size_modifier = uint32_t(scaled_final ? 2 : (ssil_half_size ? 4 : 2));
 
 		int interleave_pipeline = SSIL_INTERLEAVE_HALF;
 		if (ssil_quality == RSE::ENV_SSIL_QUALITY_LOW) {
@@ -1113,7 +1146,7 @@ void SSEffects::screen_space_indirect_lighting(Ref<RenderSceneBuffersRD> p_rende
 
 		RD::get_singleton()->compute_list_set_push_constant(compute_list, &ssil.interleave_push_constant, sizeof(SSILInterleavePushConstant));
 
-		RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_settings.full_screen_size.x, p_settings.full_screen_size.y, 1);
+		RD::get_singleton()->compute_list_dispatch_threads(compute_list, interleave_size.x, interleave_size.y, 1);
 		RD::get_singleton()->draw_command_end_label(); // Interleave
 	}
 
@@ -1540,12 +1573,24 @@ void SSEffects::ssr_set_half_size(bool p_half_size) {
 }
 
 bool SSEffects::ssr_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, SSRRenderBuffers &p_ssr_buffers, const RD::DataFormat p_color_format) {
-	if (p_ssr_buffers.half_size != ssr_half_size) {
+	Vector2i internal_size = p_render_buffers->get_internal_size();
+	uint32_t divisor = resolve_ssr_divisor(ssr_half_size, internal_size);
+	bool downsampled = divisor > 1;
+	Size2i target_size = divisor == 4
+			? Size2i(MAX(1, internal_size.x >> 2), MAX(1, internal_size.y >> 2))
+			: (divisor == 2 ? (internal_size / 2) : internal_size);
+	Size2i resolve_size = divisor == 4
+			? Size2i(MAX(1, (internal_size.x + 1) / 2), MAX(1, (internal_size.y + 1) / 2))
+			: internal_size;
+
+	if (p_ssr_buffers.half_size != downsampled || p_ssr_buffers.divisor != divisor ||
+			p_ssr_buffers.size != target_size || p_ssr_buffers.resolve_size != resolve_size) {
 		p_render_buffers->clear_context(RB_SCOPE_SSR);
 	}
 
-	Vector2i internal_size = p_render_buffers->get_internal_size();
-	p_ssr_buffers.size = ssr_half_size ? (internal_size / 2) : internal_size;
+	p_ssr_buffers.size = target_size;
+	p_ssr_buffers.resolve_size = resolve_size;
+	p_ssr_buffers.divisor = divisor;
 
 	if (p_ssr_buffers.size.x <= 0 || p_ssr_buffers.size.y <= 0 || p_render_buffers->get_view_count() == 0) {
 		p_render_buffers->clear_context(RB_SCOPE_SSR);
@@ -1566,7 +1611,7 @@ bool SSEffects::ssr_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers,
 		++p_ssr_buffers.mipmaps;
 	}
 
-	p_ssr_buffers.half_size = ssr_half_size;
+	p_ssr_buffers.half_size = downsampled;
 
 	uint32_t view_count = p_render_buffers->get_view_count();
 
@@ -1576,7 +1621,7 @@ bool SSEffects::ssr_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers,
 	if (p_render_buffers->create_texture(RB_SCOPE_SSR, RB_HIZ, RD::DATA_FORMAT_R32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, view_count, levels).is_null() ||
 			p_render_buffers->create_texture(RB_SCOPE_SSR, RB_SSR, p_color_format, usage, RD::TEXTURE_SAMPLES_1, size, view_count, levels).is_null() ||
 			p_render_buffers->create_texture(RB_SCOPE_SSR, RB_MIP_LEVEL, RD::DATA_FORMAT_R8_UNORM, usage, RD::TEXTURE_SAMPLES_1, size, view_count).is_null() ||
-			(ssr_half_size && (p_render_buffers->create_texture(RB_SCOPE_SSR, RB_NORMAL_ROUGHNESS, RD::DATA_FORMAT_R8G8B8A8_UNORM, usage, RD::TEXTURE_SAMPLES_1, size, view_count).is_null() || p_render_buffers->create_texture(RB_SCOPE_SSR, RB_FINAL, p_color_format, usage, RD::TEXTURE_SAMPLES_1, internal_size, view_count).is_null()))) {
+			(downsampled && (p_render_buffers->create_texture(RB_SCOPE_SSR, RB_NORMAL_ROUGHNESS, RD::DATA_FORMAT_R8G8B8A8_UNORM, usage, RD::TEXTURE_SAMPLES_1, size, view_count).is_null() || p_render_buffers->create_texture(RB_SCOPE_SSR, RB_FINAL, p_color_format, usage, RD::TEXTURE_SAMPLES_1, resolve_size, view_count).is_null()))) {
 		p_render_buffers->clear_context(RB_SCOPE_SSR);
 		return false;
 	}
@@ -1609,14 +1654,22 @@ bool SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 	RD *rd = RD::get_singleton();
 	const Size2i internal_size = p_render_buffers->get_internal_size();
 	const uint32_t view_count = p_render_buffers->get_view_count();
+	const bool downsampled = p_ssr_buffers.divisor > 1;
 	if (view_count == 0 || view_count > 2 || p_ssr_buffers.size.x <= 0 || p_ssr_buffers.size.y <= 0 ||
-			p_ssr_buffers.half_size != ssr_half_size || !p_normal_roughness_slices || !p_projections || !p_reprojections || !p_eye_offsets ||
+			p_ssr_buffers.half_size != downsampled || !p_normal_roughness_slices || !p_projections || !p_reprojections || !p_eye_offsets ||
 			!p_render_buffers->has_texture(RB_SCOPE_SSLF, RB_LAST_FRAME)) {
 		return false;
 	}
 	const RD::TextureFormat history_format = p_render_buffers->get_texture_format(RB_SCOPE_SSLF, RB_LAST_FRAME);
 	const Size2i history_size(history_format.width, history_format.height);
-	const uint32_t history_mip = ssr_half_size && history_size != p_ssr_buffers.size ? 1 : 0;
+	uint32_t history_mip = 0;
+	if (history_size != p_ssr_buffers.size) {
+		if (Size2i(MAX(1, history_size.x >> 1), MAX(1, history_size.y >> 1)) == p_ssr_buffers.size) {
+			history_mip = 1;
+		} else if (Size2i(MAX(1, history_size.x >> 2), MAX(1, history_size.y >> 2)) == p_ssr_buffers.size) {
+			history_mip = 2;
+		}
+	}
 	if (history_format.mipmaps <= history_mip || history_format.array_layers != view_count ||
 			Size2i(MAX(1, history_size.x >> history_mip), MAX(1, history_size.y >> history_mip)) != p_ssr_buffers.size) {
 		return false;
@@ -1667,21 +1720,23 @@ bool SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 		return false;
 	}
 
-	if (ssr_half_size) {
+	if (downsampled) {
 		RD::get_singleton()->draw_command_begin_label("SSR Downsample");
 
 		for (uint32_t v = 0; v < view_count; v++) {
 			ScreenSpaceReflectionDownsamplePushConstant push_constant;
 			push_constant.screen_size[0] = p_ssr_buffers.size.width;
 			push_constant.screen_size[1] = p_ssr_buffers.size.height;
+			push_constant.pad[0] = p_ssr_buffers.divisor;
+			push_constant.pad[1] = 0;
 
 			RID source_depth_texture = p_render_buffers->get_depth_texture(v);
 			RID dest_depth_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_HIZ, v, 0);
 			RID dest_normal_roughness_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_NORMAL_ROUGHNESS, v, 0);
 
 			Size2i parent_size = RD::get_singleton()->texture_size(source_depth_texture);
-			bool is_width_odd = (parent_size.width % 2) != 0;
-			bool is_height_odd = (parent_size.height % 2) != 0;
+			bool is_width_odd = p_ssr_buffers.divisor == 2 && (parent_size.width % 2) != 0;
+			bool is_height_odd = p_ssr_buffers.divisor == 2 && (parent_size.height % 2) != 0;
 
 			int32_t downsample_mode;
 			if (is_width_odd && is_height_odd) {
@@ -1735,7 +1790,7 @@ bool SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 
 			RID source;
 
-			if (!ssr_half_size && m == 1) { // Reuse the depth texture to not create a dependency on the previous depth copy pass.
+			if (!downsampled && m == 1) { // Reuse the depth texture to not create a dependency on the previous depth copy pass.
 				source = p_render_buffers->get_depth_texture(v);
 			} else {
 				source = p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_HIZ, v, m - 1);
@@ -1797,7 +1852,7 @@ bool SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 		RID last_frame_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSLF, RB_LAST_FRAME, v, history_mip);
 
 		RID hiz_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_HIZ, v, 0, 1, p_ssr_buffers.mipmaps);
-		RID normal_roughness_texture = ssr_half_size ? p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_NORMAL_ROUGHNESS, v, 0) : p_normal_roughness_slices[v];
+		RID normal_roughness_texture = downsampled ? p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_NORMAL_ROUGHNESS, v, 0) : p_normal_roughness_slices[v];
 		RID ssr_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_SSR, v, 0);
 		RID mip_level_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_MIP_LEVEL, v, 0);
 
@@ -1848,15 +1903,18 @@ bool SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 
 	RD::get_singleton()->draw_command_end_label();
 
-	if (ssr_half_size) {
+	if (downsampled) {
 		RD::get_singleton()->draw_command_begin_label("SSR Resolve");
 
 		RID resolve_shader = ssr.resolve_shader.version_get_shader(ssr.resolve_shader_version, 0);
+		const Size2i resolve_size = p_ssr_buffers.resolve_size.x > 0 && p_ssr_buffers.resolve_size.y > 0
+				? p_ssr_buffers.resolve_size
+				: internal_size;
 
 		for (uint32_t v = 0; v < view_count; v++) {
 			ScreenSpaceReflectionResolvePushConstant push_constant;
-			push_constant.screen_size[0] = internal_size.x;
-			push_constant.screen_size[1] = internal_size.y;
+			push_constant.screen_size[0] = resolve_size.x;
+			push_constant.screen_size[1] = resolve_size.y;
 
 			RID depth_texture = p_render_buffers->get_depth_texture(v);
 			RID depth_half_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSR, RB_HIZ, v, 0);
@@ -1877,7 +1935,7 @@ bool SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 				return fail_stage();
 			}
 			const RID set = uniform_set_cache->get_cache(resolve_shader, 0, u_depth, u_normal_roughness, u_depth_half, u_normal_roughness_half, u_ssr, u_mip_level, u_output);
-			if (!DispatchSsrPass(ssr.resolve_pipeline.get_rid(), set, &push_constant, sizeof(push_constant), internal_size)) {
+			if (!DispatchSsrPass(ssr.resolve_pipeline.get_rid(), set, &push_constant, sizeof(push_constant), resolve_size)) {
 				return fail_stage();
 			}
 		}
@@ -1889,12 +1947,16 @@ bool SSEffects::screen_space_reflection(Ref<RenderSceneBuffersRD> p_render_buffe
 
 /* Screen Space Shadows */
 void SSEffects::sscs_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, SSCSRenderBuffers &p_sscs_buffers, uint32_t p_contact_shadow_count) {
-	if (p_sscs_buffers.light_count != p_contact_shadow_count) {
+	int divisor = CLAMP(int(GLOBAL_GET("rendering/lights_and_shadows/contact_shadow/resolution_divisor")), 1, 4);
+	Size2i internal_size = p_render_buffers->get_internal_size();
+	Size2i target_size = Size2i(MAX(1, (internal_size.x + divisor - 1) / divisor), MAX(1, (internal_size.y + divisor - 1) / divisor));
+	if (p_sscs_buffers.light_count != p_contact_shadow_count || p_sscs_buffers.size != target_size) {
 		p_render_buffers->clear_context(RB_SCOPE_SSCS);
 	}
 
-	p_sscs_buffers.size = p_render_buffers->get_internal_size();
+	p_sscs_buffers.size = target_size;
 	p_sscs_buffers.light_count = p_contact_shadow_count;
+	p_sscs_buffers.divisor = divisor;
 
 	uint32_t view_count = p_render_buffers->get_view_count();
 
@@ -1978,7 +2040,7 @@ void SSEffects::screen_space_contact_shadows(Ref<RenderSceneBuffersRD> p_render_
 		push_constant.screen_size[0] = p_sscs_buffers.size.width;
 		push_constant.screen_size[1] = p_sscs_buffers.size.height;
 		push_constant.surface_thickness = p_settings.surface_thickness;
-		push_constant.blur = p_blur;
+		push_constant.blur = p_blur / float(MAX(1, p_sscs_buffers.divisor));
 		push_constant.taa_frame_count = p_taa_frame_count;
 		push_constant.light_coordinates[0] = light.x;
 		push_constant.light_coordinates[1] = light.y;
