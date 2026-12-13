@@ -2174,47 +2174,106 @@ void fragment_shader(in SceneData scene_data) {
 
 	if (!sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_GI_BUFFERS)) { //use GI buffers
 
-		vec2 coord;
-
-		if (implementation_data.gi_upscale_for_msaa) {
-			vec2 base_coord = screen_uv;
-			vec2 closest_coord = base_coord;
+		vec4 buffer_ambient;
+		if (sc_voxel_rt_gi_ambient_only() && !implementation_data.gi_upscale_for_msaa) {
+			// Edge-aware 2x2 half-res bilateral upsample using normal_roughness_buffer and alpha validity
+			// to prevent dark halos and light bleeding across beams, doorways, and window frames.
 #ifdef USE_MULTIVIEW
-			float closest_ang = dot(indirect_normal, normalize(textureLod(sampler2DArray(normal_roughness_buffer, SAMPLER_LINEAR_CLAMP), vec3(base_coord, ViewIndex), 0.0).xyz * 2.0 - 1.0));
+			vec2 half_res = vec2(textureSize(sampler2DArray(ambient_buffer, SAMPLER_NEAREST_CLAMP), 0).xy);
 #else // USE_MULTIVIEW
-			float closest_ang = dot(indirect_normal, normalize(textureLod(sampler2D(normal_roughness_buffer, SAMPLER_LINEAR_CLAMP), base_coord, 0.0).xyz * 2.0 - 1.0));
+			vec2 half_res = vec2(textureSize(sampler2D(ambient_buffer, SAMPLER_NEAREST_CLAMP), 0));
 #endif // USE_MULTIVIEW
+			vec2 half_f = screen_uv * half_res - 0.5;
+			vec2 base_px = floor(half_f);
+			vec2 f = clamp(half_f - base_px, vec2(0.0), vec2(1.0));
 
+			vec3 amb_sum = vec3(0.0);
+			float w_sum = 0.0;
+			const vec2 offsets[4] = vec2[](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0));
+			const float bil_weights[4] = float[](
+				(1.0 - f.x) * (1.0 - f.y),
+				f.x * (1.0 - f.y),
+				(1.0 - f.x) * f.y,
+				f.x * f.y
+			);
 			for (int i = 0; i < 4; i++) {
-				const vec2 neighbors[4] = vec2[](vec2(-1, 0), vec2(1, 0), vec2(0, -1), vec2(0, 1));
-				vec2 neighbour_coord = base_coord + neighbors[i] * scene_data.screen_pixel_size;
+				vec2 tap_uv = (clamp(base_px + offsets[i], vec2(0.0), max(half_res - vec2(1.0), vec2(0.0))) + 0.5) / max(half_res, vec2(1.0));
 #ifdef USE_MULTIVIEW
-				float neighbour_ang = dot(indirect_normal, normalize(textureLod(sampler2DArray(normal_roughness_buffer, SAMPLER_LINEAR_CLAMP), vec3(neighbour_coord, ViewIndex), 0.0).xyz * 2.0 - 1.0));
+				vec4 amb_tap = textureLod(sampler2DArray(ambient_buffer, SAMPLER_NEAREST_CLAMP), vec3(tap_uv, ViewIndex), 0.0);
+				vec3 nr_raw = textureLod(sampler2DArray(normal_roughness_buffer, SAMPLER_NEAREST_CLAMP), vec3(tap_uv, ViewIndex), 0.0).xyz * 2.0 - 1.0;
 #else // USE_MULTIVIEW
-				float neighbour_ang = dot(indirect_normal, normalize(textureLod(sampler2D(normal_roughness_buffer, SAMPLER_LINEAR_CLAMP), neighbour_coord, 0.0).xyz * 2.0 - 1.0));
+				vec4 amb_tap = textureLod(sampler2D(ambient_buffer, SAMPLER_NEAREST_CLAMP), tap_uv, 0.0);
+				vec3 nr_raw = textureLod(sampler2D(normal_roughness_buffer, SAMPLER_NEAREST_CLAMP), tap_uv, 0.0).xyz * 2.0 - 1.0;
 #endif // USE_MULTIVIEW
-				if (neighbour_ang > closest_ang) {
-					closest_ang = neighbour_ang;
-					closest_coord = neighbour_coord;
+				if (amb_tap.a < 0.5) {
+					continue;
 				}
+				float nr_len2 = dot(nr_raw, nr_raw);
+				vec3 tap_n = nr_len2 > 1e-4 ? nr_raw * inversesqrt(nr_len2) : indirect_normal;
+				float w_n = pow(max(dot(indirect_normal, tap_n), 0.0), 16.0);
+				float w = max(bil_weights[i], 1e-3) * (w_n + 1e-4);
+				amb_sum += amb_tap.rgb * w;
+				w_sum += w;
+			}
+			if (w_sum > 1e-5) {
+				buffer_ambient = vec4(amb_sum / w_sum, 1.0);
+			} else {
+#ifdef USE_MULTIVIEW
+				buffer_ambient = textureLod(sampler2DArray(ambient_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex), 0.0);
+#else // USE_MULTIVIEW
+				buffer_ambient = textureLod(sampler2D(ambient_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
+#endif // USE_MULTIVIEW
+			}
+			ambient_light = mix(ambient_light, buffer_ambient.rgb, buffer_ambient.a);
+		} else {
+			vec2 coord;
+
+			if (implementation_data.gi_upscale_for_msaa) {
+				vec2 base_coord = screen_uv;
+				vec2 closest_coord = base_coord;
+#ifdef USE_MULTIVIEW
+				float closest_ang = dot(indirect_normal, normalize(textureLod(sampler2DArray(normal_roughness_buffer, SAMPLER_LINEAR_CLAMP), vec3(base_coord, ViewIndex), 0.0).xyz * 2.0 - 1.0));
+#else // USE_MULTIVIEW
+				float closest_ang = dot(indirect_normal, normalize(textureLod(sampler2D(normal_roughness_buffer, SAMPLER_LINEAR_CLAMP), base_coord, 0.0).xyz * 2.0 - 1.0));
+#endif // USE_MULTIVIEW
+
+				for (int i = 0; i < 4; i++) {
+					const vec2 neighbors[4] = vec2[](vec2(-1, 0), vec2(1, 0), vec2(0, -1), vec2(0, 1));
+					vec2 neighbour_coord = base_coord + neighbors[i] * scene_data.screen_pixel_size;
+#ifdef USE_MULTIVIEW
+					float neighbour_ang = dot(indirect_normal, normalize(textureLod(sampler2DArray(normal_roughness_buffer, SAMPLER_LINEAR_CLAMP), vec3(neighbour_coord, ViewIndex), 0.0).xyz * 2.0 - 1.0));
+#else // USE_MULTIVIEW
+					float neighbour_ang = dot(indirect_normal, normalize(textureLod(sampler2D(normal_roughness_buffer, SAMPLER_LINEAR_CLAMP), neighbour_coord, 0.0).xyz * 2.0 - 1.0));
+#endif // USE_MULTIVIEW
+					if (neighbour_ang > closest_ang) {
+						closest_ang = neighbour_ang;
+						closest_coord = neighbour_coord;
+					}
+				}
+
+				coord = closest_coord;
+
+			} else {
+				coord = screen_uv;
 			}
 
-			coord = closest_coord;
-
-		} else {
-			coord = screen_uv;
-		}
-
 #ifdef USE_MULTIVIEW
-		vec4 buffer_ambient = textureLod(sampler2DArray(ambient_buffer, SAMPLER_LINEAR_CLAMP), vec3(coord, ViewIndex), 0.0);
-		vec4 buffer_reflection = textureLod(sampler2DArray(reflection_buffer, SAMPLER_LINEAR_CLAMP), vec3(coord, ViewIndex), 0.0);
+			buffer_ambient = textureLod(sampler2DArray(ambient_buffer, SAMPLER_LINEAR_CLAMP), vec3(coord, ViewIndex), 0.0);
 #else // USE_MULTIVIEW
-		vec4 buffer_ambient = textureLod(sampler2D(ambient_buffer, SAMPLER_LINEAR_CLAMP), coord, 0.0);
-		vec4 buffer_reflection = textureLod(sampler2D(reflection_buffer, SAMPLER_LINEAR_CLAMP), coord, 0.0);
+			buffer_ambient = textureLod(sampler2D(ambient_buffer, SAMPLER_LINEAR_CLAMP), coord, 0.0);
 #endif // USE_MULTIVIEW
 
-		ambient_light = mix(ambient_light, buffer_ambient.rgb, buffer_ambient.a);
-		indirect_specular_light = mix(indirect_specular_light, buffer_reflection.rgb, buffer_reflection.a);
+			ambient_light = mix(ambient_light, buffer_ambient.rgb, buffer_ambient.a);
+
+			if (!sc_voxel_rt_gi_ambient_only()) {
+#ifdef USE_MULTIVIEW
+				vec4 buffer_reflection = textureLod(sampler2DArray(reflection_buffer, SAMPLER_LINEAR_CLAMP), vec3(coord, ViewIndex), 0.0);
+#else // USE_MULTIVIEW
+				vec4 buffer_reflection = textureLod(sampler2D(reflection_buffer, SAMPLER_LINEAR_CLAMP), coord, 0.0);
+#endif // USE_MULTIVIEW
+				indirect_specular_light = mix(indirect_specular_light, buffer_reflection.rgb, buffer_reflection.a);
+			}
+		}
 	}
 #endif // !USE_LIGHTMAP
 
@@ -2702,6 +2761,13 @@ void fragment_shader(in SceneData scene_data) {
 	}
 
 #ifndef USE_VERTEX_LIGHTING
+	uint vgi_local_vis_mask = 0xFFFFFFFFu;
+	if (sc_voxel_rt_gi_local_light_vis()) {
+		ivec2 vgi_vis_size = textureSize(usampler2D(voxel_rt_gi_light_vis_buffer, SAMPLER_NEAREST_CLAMP), 0);
+		ivec2 vgi_vis_pix = clamp(ivec2(screen_uv * vec2(vgi_vis_size)), ivec2(0), max(vgi_vis_size - ivec2(1), ivec2(0)));
+		vgi_local_vis_mask = texelFetch(usampler2D(voxel_rt_gi_light_vis_buffer, SAMPLER_NEAREST_CLAMP), vgi_vis_pix, 0).r;
+	}
+
 	{ //omni lights
 
 		uint cluster_omni_offset = cluster_offset;
@@ -2737,6 +2803,13 @@ void fragment_shader(in SceneData scene_data) {
 
 				if (omni_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
 					continue; // Statically baked light and object uses lightmap, skip
+				}
+
+				if (sc_voxel_rt_gi_local_light_vis() && light_index < voxel_rt_gi_light_map.omni_count) {
+					uint vgi_slot = voxel_rt_gi_light_map.entries[light_index] & 0xFFu;
+					if (vgi_slot < 32u && (vgi_local_vis_mask & (1u << vgi_slot)) == 0u) {
+						continue;
+					}
 				}
 
 				light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
@@ -2798,6 +2871,13 @@ void fragment_shader(in SceneData scene_data) {
 
 				if (spot_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
 					continue; // Statically baked light and object uses lightmap, skip
+				}
+
+				if (sc_voxel_rt_gi_local_light_vis() && light_index < voxel_rt_gi_light_map.spot_count) {
+					uint vgi_slot = voxel_rt_gi_light_map.entries[voxel_rt_gi_light_map.omni_count + light_index] & 0xFFu;
+					if (vgi_slot < 32u && (vgi_local_vis_mask & (1u << vgi_slot)) == 0u) {
+						continue;
+					}
 				}
 
 				light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,

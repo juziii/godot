@@ -43,6 +43,7 @@
 #include "servers/rendering/renderer_rd/effects/vrs.h"
 #include "servers/rendering/renderer_rd/environment/gi.h"
 #include "servers/rendering/renderer_rd/environment/sky.h"
+#include "servers/rendering/renderer_rd/environment/voxel_rt_gi.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
@@ -124,6 +125,7 @@ protected:
 
 	RendererRD::SkyRD sky;
 	RendererRD::GI gi;
+	RendererRD::VoxelRTGI voxel_rt_gi;
 
 	virtual void _update_shader_quality_settings() {}
 	static bool _debug_draw_can_use_effects(RSE::ViewportDebugDraw p_debug_draw);
@@ -190,6 +192,7 @@ public:
 	/* GI */
 
 	RendererRD::GI *get_gi() { return &gi; }
+	RendererRD::VoxelRTGI *get_voxel_rt_gi() { return &voxel_rt_gi; }
 
 	/* SKY */
 

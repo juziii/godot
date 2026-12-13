@@ -706,6 +706,15 @@ public:
 		return li->light;
 	}
 
+	_FORCE_INLINE_ uint32_t get_omni_light_count() const { return omni_light_count; }
+	_FORCE_INLINE_ uint32_t get_spot_light_count() const { return spot_light_count; }
+	_FORCE_INLINE_ RID get_sorted_omni_light_base_rid(uint32_t p_idx) const {
+		return (omni_light_sort && p_idx < omni_light_count && omni_light_sort[p_idx].light_instance) ? omni_light_sort[p_idx].light_instance->light : RID();
+	}
+	_FORCE_INLINE_ RID get_sorted_spot_light_base_rid(uint32_t p_idx) const {
+		return (spot_light_sort && p_idx < spot_light_count && spot_light_sort[p_idx].light_instance) ? spot_light_sort[p_idx].light_instance->light : RID();
+	}
+
 	_FORCE_INLINE_ Transform3D light_instance_get_base_transform(RID p_light_instance) {
 		LightInstance *li = light_instance_owner.get_or_null(p_light_instance);
 		return li->transform;

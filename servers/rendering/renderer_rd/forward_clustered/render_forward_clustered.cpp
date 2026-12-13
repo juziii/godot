@@ -1094,16 +1094,16 @@ void RenderForwardClustered::_collect_gpu_scene_state_flags(const LocalVector<GP
 	}
 }
 
-void RenderForwardClustered::_append_gpu_scene_instance_data(RenderListType p_render_list, LocalVector<GPUSceneCuller::CullViewResult> &p_results, int *p_render_info, uint32_t p_base_offset, bool p_flush) {
+void RenderForwardClustered::_append_gpu_scene_instance_data(RenderListType p_render_list, LocalVector<GPUSceneCuller::CullViewResult> &p_results, int *p_render_info, uint32_t p_base_offset, bool p_flush, bool p_using_opaque_gi) {
 	thread_local LocalVector<GPUSceneCuller::CullViewResult *> single_batch;
 	single_batch.clear();
 	for (uint32_t i = 0; i < p_results.size(); i++) {
 		single_batch.push_back(&p_results[i]);
 	}
-	_append_gpu_scene_instance_data_batch(p_render_list, single_batch, p_render_info, p_base_offset, p_flush);
+	_append_gpu_scene_instance_data_batch(p_render_list, single_batch, p_render_info, p_base_offset, p_flush, p_using_opaque_gi);
 }
 
-void RenderForwardClustered::_append_gpu_scene_instance_data_batch(RenderListType p_render_list, LocalVector<GPUSceneCuller::CullViewResult *> &p_result_batches, int *p_render_info, uint32_t p_base_offset, bool p_flush) {
+void RenderForwardClustered::_append_gpu_scene_instance_data_batch(RenderListType p_render_list, LocalVector<GPUSceneCuller::CullViewResult *> &p_result_batches, int *p_render_info, uint32_t p_base_offset, bool p_flush, bool p_using_opaque_gi) {
 	uint32_t total_gpu_scene_slots = 0;
 	for (const GPUSceneCuller::CullViewResult *res : p_result_batches) {
 		if (res) {
@@ -1145,6 +1145,9 @@ void RenderForwardClustered::_append_gpu_scene_instance_data_batch(RenderListTyp
 			instance_data.set_lightmap_uv_scale(Rect2(0.0, 0.0, 1.0, 1.0));
 
 			uint32_t flags = INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR | INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA;
+			if (p_using_opaque_gi) {
+				flags |= INSTANCE_DATA_FLAG_USE_GI_BUFFERS;
+			}
 			if (bucket.uses_non_uniform_scale) {
 				flags |= INSTANCE_DATA_FLAGS_NON_UNIFORM_SCALE;
 			}
@@ -2938,6 +2941,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool using_sscs = false;
 	bool using_sdfgi = false;
 	bool using_voxelgi = false;
+	bool using_voxel_rt_gi = false;
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
 	bool using_ssil = !is_reflection_probe && p_render_data->environment.is_valid() && environment_get_ssil_enabled(p_render_data->environment);
 	bool using_motion_pass = rb_data.is_valid() && using_upscaling;
@@ -2992,6 +2996,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			using_sscs = true;
 		}
 
+		using_voxel_rt_gi = !using_voxelgi && !using_sdfgi && !bDeferredRequested && voxel_rt_gi.is_active_for_viewport(p_render_data->viewport);
+		if (!using_voxel_rt_gi && rb.is_valid() && rb->has_custom_data(RB_SCOPE_VOXEL_RT_GI)) {
+			voxel_rt_gi.viewport_release_render_buffers(p_render_data->viewport, rb);
+		}
+
 		if (p_render_data->scene_data->view_count > 1) {
 			color_pass_flags |= COLOR_PASS_FLAG_MULTIVIEW;
 			// Try enabling here in case is_xr_enabled() returns false.
@@ -3031,7 +3040,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 	}
 
-	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
+	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi || using_voxel_rt_gi, using_motion_pass);
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
 	render_list[RENDER_LIST_MOTION].sort_by_key();
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
@@ -3063,7 +3072,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
 	_fill_instance_data(RENDER_LIST_OPAQUE, render_info, 0, -1, gpu_scene_opaque_count == 0u, gpu_scene_opaque_count);
 	if (gpu_scene_opaque_count > 0u) {
-		_append_gpu_scene_instance_data(RENDER_LIST_OPAQUE, main_gpu_scene_cull_results, render_info, render_list[RENDER_LIST_OPAQUE].elements.size(), true);
+		_append_gpu_scene_instance_data(RENDER_LIST_OPAQUE, main_gpu_scene_cull_results, render_info, render_list[RENDER_LIST_OPAQUE].elements.size(), true, using_sdfgi || using_voxelgi || using_voxel_rt_gi);
 	}
 	_fill_instance_data(RENDER_LIST_MOTION, render_info);
 	_fill_instance_data(RENDER_LIST_ALPHA, render_info);
@@ -3077,6 +3086,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		} else if (p_render_data->environment.is_valid()) {
 			if (using_ssr ||
 					using_sdfgi ||
+					using_voxel_rt_gi ||
 					environment_get_ssao_enabled(p_render_data->environment) ||
 					using_ssil ||
 					using_sscs ||
@@ -3085,7 +3095,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					scene_state.used_normal_texture) {
 				depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 			}
-		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER || scene_state.used_normal_texture) {
+		} else if (using_voxel_rt_gi || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER || scene_state.used_normal_texture) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		}
 
@@ -3259,7 +3269,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	bool debug_voxelgis = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_ALBEDO || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_EMISSION;
 	bool debug_sdfgi_probes = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SDFGI_PROBES;
-	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil;
+	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil || using_voxel_rt_gi;
 	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
 
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
@@ -3285,7 +3295,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
 
-		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth;
+		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || using_voxel_rt_gi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth;
 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, &main_gpu_scene_cull_results);
 		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
 
@@ -3339,6 +3349,26 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 	const PreOpaqueEffects pre_opaque_effects = _pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sscs, using_sdfgi || using_voxelgi, normal_roughness_views, voxel_gi_views, depth_pre_pass);
 	const RID ridScreenAo = pre_opaque_effects.ssao;
+
+	if (using_voxel_rt_gi) {
+		RENDER_TIMESTAMP("VoxelRTGI Pre-Opaque");
+		voxel_rt_gi.process_pre_opaque(
+				p_render_data,
+				rb,
+				normal_roughness_views[0],
+				light_storage,
+				light_storage->get_omni_light_count(),
+				light_storage->get_spot_light_count(),
+				scene_state.ubo.cluster_shift,
+				scene_state.ubo.cluster_width,
+				scene_state.ubo.cluster_type_size,
+				scene_state.ubo.max_cluster_element_count_div_32);
+		base_specialization.voxel_rt_gi_ambient_only = 1;
+		base_specialization.voxel_rt_gi_local_light_vis = voxel_rt_gi.is_local_light_vis_enabled_for_viewport(p_render_data->viewport) ? 1 : 0;
+	} else {
+		base_specialization.voxel_rt_gi_ambient_only = 0;
+		base_specialization.voxel_rt_gi_local_light_vis = 0;
+	}
 
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
@@ -3650,25 +3680,54 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		rb->ensure_upscaled();
 	}
 
-	if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
+	const uint32_t vgi_water_mask = (using_voxel_rt_gi && rb_data.is_valid()) ? voxel_rt_gi.get_water_prepass_layer_mask_for_viewport(p_render_data->viewport) : 0u;
+	const bool vgi_need_water_copies = (vgi_water_mask != 0u) && !render_list[RENDER_LIST_ALPHA].elements.is_empty();
+
+	if (scene_state.used_screen_texture || global_surface_data.screen_texture_used || vgi_need_water_copies) {
 		RENDER_TIMESTAMP("Copy Screen Texture");
 
 		_render_buffers_ensure_screen_texture(p_render_data);
 
-		if (scene_state.used_screen_texture) {
+		if (scene_state.used_screen_texture || vgi_need_water_copies) {
 			// Copy screen texture to backbuffer so we can read from it
 			_render_buffers_copy_screen_texture(p_render_data);
 		}
 	}
 
-	if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
+	if (scene_state.used_depth_texture || global_surface_data.depth_texture_used || vgi_need_water_copies) {
 		RENDER_TIMESTAMP("Copy Depth Texture");
 
 		_render_buffers_ensure_depth_texture(p_render_data);
 
-		if (scene_state.used_depth_texture) {
+		if (scene_state.used_depth_texture || vgi_need_water_copies) {
 			// Copy depth texture to backbuffer so we can read from it
 			_render_buffers_copy_depth_texture(p_render_data);
+		}
+	}
+
+	if (vgi_need_water_copies) {
+		RID water_fb = voxel_rt_gi.viewport_get_water_prepass_fb(rb);
+		if (water_fb.is_valid()) {
+			LocalVector<GeometryInstanceSurfaceDataCache *> water_elems;
+			LocalVector<RenderElementInfo> water_info;
+			for (uint32_t i = 0; i < render_list[RENDER_LIST_ALPHA].elements.size(); i++) {
+				GeometryInstanceSurfaceDataCache *surf = render_list[RENDER_LIST_ALPHA].elements[i];
+				if (surf && surf->owner && (surf->owner->layer_mask & vgi_water_mask) != 0u) {
+					water_elems.push_back(surf);
+					water_info.push_back(render_list[RENDER_LIST_ALPHA].element_info[i]);
+				}
+			}
+			if (!water_elems.is_empty()) {
+				RENDER_TIMESTAMP("VoxelRTGI Water Prepass + Reflection");
+				RD::get_singleton()->draw_command_begin_label("VoxelRTGI Water Prepass");
+				Vector<Color> water_clear;
+				water_clear.push_back(Color(0, 0, 0, 0));
+				RID water_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, nullptr, false, RID(), samplers, depth_prepass_uniform_buffer_index);
+				RenderListParameters water_params(water_elems.ptr(), water_info.ptr(), water_elems.size(), reverse_cull, PASS_MODE_DEPTH_NORMAL_ROUGHNESS, 0, true, p_render_data->directional_light_soft_shadows, water_rp_uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, base_specialization, false);
+				_render_list_with_draw_list(&water_params, water_fb, RD::DRAW_CLEAR_ALL, water_clear, 0.0f);
+				RD::get_singleton()->draw_command_end_label();
+				voxel_rt_gi.process_water_reflection(p_render_data, rb);
+			}
 		}
 	}
 
@@ -5044,6 +5103,26 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		uniforms.push_back(u);
 	}
 #endif // MODULE_TEXTURE_STREAMING_ENABLED
+	{
+		RD::Uniform u;
+		u.binding = 39;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		RID vis_tex = (p_render_data && rb.is_valid() && voxel_rt_gi.is_active_for_viewport(p_render_data->viewport))
+				? voxel_rt_gi.viewport_get_local_light_vis_buffer(rb)
+				: RID();
+		u.append_id(vis_tex.is_valid() ? vis_tex : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_UINT));
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u;
+		u.binding = 40;
+		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		RID map_buf = (p_render_data && voxel_rt_gi.is_active_for_viewport(p_render_data->viewport))
+				? voxel_rt_gi.viewport_get_view_light_map_buffer(p_render_data->viewport)
+				: RID();
+		u.append_id(map_buf.is_valid() ? map_buf : scene_shader.default_vec4_xform_buffer);
+		uniforms.push_back(u);
+	}
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.get_default_shader_rd(is_multiview), RENDER_PASS_UNIFORM_SET, uniforms);
 }

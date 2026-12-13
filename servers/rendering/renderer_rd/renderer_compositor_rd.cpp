@@ -36,6 +36,7 @@
 #include "core/os/os.h"
 #include "drivers/streamline/streamline.h"
 #include "servers/display/display_server.h"
+#include "servers/rendering/renderer_rd/environment/voxel_rt_gi.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered_pt.h"
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -207,6 +208,180 @@ void RendererCompositorRD::gpu_scene_free_instances(RID p_scene, const PackedInt
 	if (gpu_scene_storage != nullptr) {
 		gpu_scene_storage->gpu_scene_free_instances(p_scene, p_handles);
 	}
+}
+
+bool RendererCompositorRD::voxel_rt_gi_is_supported() const {
+	const RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	return gi != nullptr && gi->is_supported();
+}
+
+RID RendererCompositorRD::voxel_rt_gi_world_create() {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	return gi != nullptr ? gi->world_create() : RID();
+}
+
+void RendererCompositorRD::voxel_rt_gi_viewport_bind_world(RID p_viewport, RID p_world) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi != nullptr) {
+		gi->viewport_bind_world(p_viewport, p_world);
+	}
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_set_config_packed(RID p_world, const PackedByteArray &p_config_bytes) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi == nullptr) {
+		return;
+	}
+	ERR_FAIL_COND(p_config_bytes.size() < 76);
+	const uint8_t *p = p_config_bytes.ptr();
+	uint32_t enabled_u = 0, flags = 0;
+	RendererRD::VoxelRTGI::Config cfg;
+	memcpy(&enabled_u, p + 0, 4);
+	memcpy(&cfg.tier, p + 4, 4);
+	memcpy(&cfg.l0_dims.x, p + 8, 4);
+	memcpy(&cfg.l0_dims.y, p + 12, 4);
+	memcpy(&cfg.l0_dims.z, p + 16, 4);
+	memcpy(&cfg.l1_dims.x, p + 20, 4);
+	memcpy(&cfg.l1_dims.y, p + 24, 4);
+	memcpy(&cfg.l1_dims.z, p + 28, 4);
+	memcpy(&cfg.l0_cell_size_m, p + 32, 4);
+	memcpy(&cfg.l1_cell_size_m, p + 36, 4);
+	memcpy(&cfg.world_to_meters, p + 40, 4);
+	memcpy(&cfg.max_shadowed_lights, p + 44, 4);
+	memcpy(&cfg.split_pool_capacity, p + 48, 4);
+	memcpy(&cfg.staging_capacity, p + 52, 4);
+	memcpy(&flags, p + 56, 4);
+	memcpy(&cfg.water_reflection_intensity, p + 60, 4);
+	memcpy(&cfg.indirect_saturation_limit, p + 64, 4);
+	memcpy(&cfg.min_indoor_ambient, p + 68, 4);
+	memcpy(&cfg.water_prepass_layer_mask, p + 72, 4);
+	cfg.enabled = enabled_u != 0u;
+	cfg.water_reflection_enabled = (flags & 1u) != 0u;
+	cfg.local_light_shadow_enabled = (flags & 2u) != 0u;
+	gi->world_set_config(p_world, cfg);
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_set_frame_params_packed(RID p_world, const PackedByteArray &p_params_bytes) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi == nullptr) {
+		return;
+	}
+	ERR_FAIL_COND(p_params_bytes.size() < 92);
+	const uint8_t *p = p_params_bytes.ptr();
+	RendererRD::VoxelRTGI::FrameParams fp;
+	memcpy(&fp.anchor_l0_m.x, p + 0, 4);
+	memcpy(&fp.anchor_l0_m.y, p + 4, 4);
+	memcpy(&fp.anchor_l0_m.z, p + 8, 4);
+	memcpy(&fp.anchor_l1_m.x, p + 12, 4);
+	memcpy(&fp.anchor_l1_m.y, p + 16, 4);
+	memcpy(&fp.anchor_l1_m.z, p + 20, 4);
+	memcpy(&fp.sun_dir.x, p + 24, 4);
+	memcpy(&fp.sun_dir.y, p + 28, 4);
+	memcpy(&fp.sun_dir.z, p + 32, 4);
+	memcpy(&fp.sun_color.r, p + 36, 4);
+	memcpy(&fp.sun_color.g, p + 40, 4);
+	memcpy(&fp.sun_color.b, p + 44, 4);
+	memcpy(&fp.sun_irradiance_scale, p + 48, 4);
+	memcpy(&fp.sky_zenith_color.r, p + 52, 4);
+	memcpy(&fp.sky_zenith_color.g, p + 56, 4);
+	memcpy(&fp.sky_zenith_color.b, p + 60, 4);
+	memcpy(&fp.sky_horizon_color.r, p + 64, 4);
+	memcpy(&fp.sky_horizon_color.g, p + 68, 4);
+	memcpy(&fp.sky_horizon_color.b, p + 72, 4);
+	memcpy(&fp.sun_bounce_ema, p + 76, 4);
+	memcpy(&fp.inject_budget, p + 80, 4);
+	memcpy(&fp.skyvis_budget, p + 84, 4);
+	uint32_t freeze_u = 0;
+	memcpy(&freeze_u, p + 88, 4);
+	fp.pause_freeze = freeze_u != 0u;
+	gi->world_set_frame_params(p_world, fp);
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_set_debug_mode(RID p_world, int p_mode, const Color &p_fixed_color) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi != nullptr) {
+		gi->world_set_debug_mode(p_world, uint32_t(MAX(0, p_mode)), p_fixed_color);
+	}
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_set_force_no_rt_fallback(RID p_world, bool p_force) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi != nullptr) {
+		gi->world_set_force_no_rt_fallback(p_world, p_force);
+	}
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_upsert_chunk_proxy(RID p_world, int64_t p_chunk_key, const PackedByteArray &p_vertices_bytes, const PackedByteArray &p_indices_bytes, const PackedByteArray &p_primitives_bytes) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi != nullptr) {
+		gi->world_upsert_chunk_proxy(p_world, uint64_t(p_chunk_key), p_vertices_bytes, p_indices_bytes, p_primitives_bytes);
+	}
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_remove_chunk_proxy(RID p_world, int64_t p_chunk_key) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi != nullptr) {
+		gi->world_remove_chunk_proxy(p_world, uint64_t(p_chunk_key));
+	}
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_register_shared_asset(RID p_world, int64_t p_asset_key, const PackedByteArray &p_vertices_bytes, const PackedByteArray &p_indices_bytes, const PackedByteArray &p_primitives_bytes) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi != nullptr) {
+		gi->world_register_shared_asset(p_world, uint64_t(p_asset_key), p_vertices_bytes, p_indices_bytes, p_primitives_bytes);
+	}
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_unregister_shared_asset(RID p_world, int64_t p_asset_key) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi != nullptr) {
+		gi->world_unregister_shared_asset(p_world, uint64_t(p_asset_key));
+	}
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_update_dynamic_instances(RID p_world, const PackedByteArray &p_instance_bytes, bool p_replace_all) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi != nullptr) {
+		gi->world_update_dynamic_instances(p_world, p_instance_bytes, p_replace_all);
+	}
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_upload_voxel_masks(RID p_world, int p_level, const Vector3i &p_box_min, const Vector3i &p_box_size, const PackedByteArray &p_masks_u16_bytes, const PackedByteArray &p_split_keys_bytes, bool p_clear_box_only) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi != nullptr) {
+		gi->world_upload_voxel_masks(p_world, uint32_t(MAX(0, p_level)), p_box_min, p_box_size, p_masks_u16_bytes, p_split_keys_bytes, p_clear_box_only);
+	}
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_push_invalidation_boxes(RID p_world, int p_level, const PackedByteArray &p_boxes_i32_bytes, bool p_mark_skyvis_dirty) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi != nullptr) {
+		gi->world_push_invalidation_boxes(p_world, uint32_t(MAX(0, p_level)), p_boxes_i32_bytes, p_mark_skyvis_dirty);
+	}
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_update_local_lights(RID p_world, const PackedByteArray &p_lights_bytes) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi != nullptr) {
+		gi->world_update_local_lights(p_world, p_lights_bytes);
+	}
+}
+
+void RendererCompositorRD::voxel_rt_gi_world_set_emissive_palette(RID p_world, const PackedByteArray &p_rgba_f32_bytes) {
+	RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	if (gi != nullptr) {
+		gi->world_set_emissive_palette(p_world, p_rgba_f32_bytes);
+	}
+}
+
+RID RendererCompositorRD::voxel_rt_gi_viewport_get_water_reflection_rd_rid(RID p_viewport) const {
+	const RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	return gi != nullptr ? gi->viewport_get_water_reflection_rd_rid(p_viewport) : RID();
+}
+
+RID RendererCompositorRD::voxel_rt_gi_viewport_get_debug_rd_rid(RID p_viewport) const {
+	const RendererRD::VoxelRTGI *gi = RendererRD::VoxelRTGI::get_singleton();
+	return gi != nullptr ? gi->viewport_get_debug_rd_rid(p_viewport) : RID();
 }
 
 void RendererCompositorRD::begin_frame(double frame_step) {

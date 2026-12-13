@@ -1670,6 +1670,8 @@ bool RendererSceneRenderRD::free(RID p_rid) {
 		RSG::camera_attributes->camera_attributes_free(p_rid);
 	} else if (gi.voxel_gi_instance_owns(p_rid)) {
 		gi.voxel_gi_instance_free(p_rid);
+	} else if (voxel_rt_gi.owns_world(p_rid)) {
+		voxel_rt_gi.world_free(p_rid);
 	} else if (sky.sky_owner.owns(p_rid)) {
 		sky.update_dirty_skys();
 		sky.free_sky(p_rid);
@@ -1981,6 +1983,7 @@ void RendererSceneRenderRD::init() {
 	if (is_dynamic_gi_supported()) {
 		gi.init(&sky);
 	}
+	voxel_rt_gi.init();
 
 	{ //decals
 		RendererRD::TextureStorage::get_singleton()->set_max_decals(max_cluster_elements);
@@ -2087,6 +2090,8 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 	if (volumetric_fog_noise_texture.is_valid()) {
 		RD::get_singleton()->free_rid(volumetric_fog_noise_texture);
 	}
+
+	voxel_rt_gi.free();
 
 	if (is_dynamic_gi_supported()) {
 		gi.free();

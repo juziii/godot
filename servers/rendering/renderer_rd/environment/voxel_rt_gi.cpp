@@ -1,0 +1,2493 @@
+/**************************************************************************/
+/*  voxel_rt_gi.cpp                                                       */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "voxel_rt_gi.h"
+
+#include "core/math/math_funcs.h"
+#include "core/templates/sort_array.h"
+#include "servers/rendering/renderer_rd/environment/gi.h"
+#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+
+#include <cstring>
+
+using namespace RendererRD;
+
+VoxelRTGI *VoxelRTGI::singleton = nullptr;
+
+namespace {
+
+constexpr uint16_t VGI_CELL_SOLID_BIT = 1u << 6;
+constexpr uint16_t VGI_SPLIT_MASK_BITS = 3u << 8;
+constexpr uint16_t VGI_CELL_VALID_BIT = 1u << 12;
+constexpr uint16_t VGI_FAST_TICKS_SHIFT = 13u;
+constexpr uint16_t VGI_FAST_TICKS_MASK = 7u << VGI_FAST_TICKS_SHIFT;
+
+constexpr uint32_t VGI_LIGHT_GRID_BIN_STRIDE = 8u;
+constexpr uint32_t VGI_MAX_SHADOWED_LIGHTS = 32u;
+
+_FORCE_INLINE_ uint32_t _vgi_hash_u32(uint32_t x) {
+	x = ((x >> 16u) ^ x) * 0x45d9f3bu;
+	x = ((x >> 16u) ^ x) * 0x45d9f3bu;
+	x = (x >> 16u) ^ x;
+	return x;
+}
+
+_FORCE_INLINE_ uint32_t _vgi_pack_split_key(const Vector3i &p_world_cell, uint32_t p_level) {
+	return (uint32_t(p_world_cell.x) & 0x3FFu) |
+			((uint32_t(p_world_cell.y) & 0x3FFu) << 10u) |
+			((uint32_t(p_world_cell.z) & 0x3FFu) << 20u) |
+			((p_level & 1u) << 30u);
+}
+
+_FORCE_INLINE_ uint32_t _vgi_pack_logical_work_item(const Vector3i &p_cell, uint32_t p_level, uint32_t p_sub_part) {
+	return (uint32_t(p_cell.x) & 0x3FFu) |
+			((uint32_t(p_cell.y) & 0x3FFu) << 10u) |
+			((uint32_t(p_cell.z) & 0x3FFu) << 20u) |
+			((p_level & 1u) << 30u) |
+			((p_sub_part & 1u) << 31u);
+}
+
+_FORCE_INLINE_ Vector3i _vgi_anchor_cell(const Vector3 &p_anchor_m, float p_cell_size_m) {
+	float cs = MAX(p_cell_size_m, 0.01f);
+	return Vector3i(
+			int32_t(Math::round(p_anchor_m.x / cs)),
+			int32_t(Math::round(p_anchor_m.y / cs)),
+			int32_t(Math::round(p_anchor_m.z / cs)));
+}
+
+_FORCE_INLINE_ Vector3i _vgi_world_to_texel(const Vector3i &p_world_cell, const Vector3i &p_dims) {
+	int32_t mx = p_world_cell.x % p_dims.x;
+	int32_t my = p_world_cell.y % p_dims.y;
+	int32_t mz = p_world_cell.z % p_dims.z;
+	return Vector3i(
+			mx < 0 ? mx + p_dims.x : mx,
+			my < 0 ? my + p_dims.y : my,
+			mz < 0 ? mz + p_dims.z : mz);
+}
+
+_FORCE_INLINE_ uint64_t _vgi_cell_flat_index(const Vector3i &p_texel, const Vector3i &p_dims) {
+	return (uint64_t(p_texel.z) * uint64_t(p_dims.y) + uint64_t(p_texel.y)) * uint64_t(p_dims.x) + uint64_t(p_texel.x);
+}
+
+_FORCE_INLINE_ uint32_t _vgi_next_pow2(uint32_t v) {
+	if (v <= 1u) {
+		return 1u;
+	}
+	v--;
+	v |= v >> 1;
+	v |= v >> 2;
+	v |= v >> 4;
+	v |= v >> 8;
+	v |= v >> 16;
+	return v + 1u;
+}
+
+template <typename T>
+void _vgi_ensure_storage_buffer(RID &r_buf, uint32_t &r_capacity, uint32_t p_needed, bool p_enable_as_flags = false) {
+	if (p_needed <= r_capacity && r_buf.is_valid()) {
+		return;
+	}
+	if (r_buf.is_valid()) {
+		RD::get_singleton()->free_rid(r_buf);
+		r_buf = RID();
+	}
+	r_capacity = MAX(p_needed, 64u);
+	uint32_t bytes = r_capacity * uint32_t(sizeof(T));
+	uint32_t creation_bits = p_enable_as_flags ? RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT : 0u;
+	(void)creation_bits;
+	r_buf = RD::get_singleton()->storage_buffer_create(bytes);
+}
+
+void _vgi_free_rid(RID &r_rid) {
+	if (r_rid.is_valid()) {
+		RD::get_singleton()->free_rid(r_rid);
+		r_rid = RID();
+	}
+}
+
+struct StagingEntryCPU {
+	uint32_t packed_coord;
+	uint32_t split_slot;
+	uint32_t skyvis_packed;
+	uint32_t pad0;
+	float sh_r[4];
+	float sh_g[4];
+	float sh_b[4];
+};
+static_assert(sizeof(StagingEntryCPU) == 64, "StagingEntryCPU must match std430 FVoxelRtGiStagingEntry (64 bytes)");
+static_assert(sizeof(VoxelRTGI::FrameParamsUBO) == 656, "FrameParamsUBO size check");
+static_assert(sizeof(VoxelRTGI::GPULight) == 64, "GPULight must match std430 FVoxelRtGiLight (64 bytes)");
+static_assert(sizeof(VoxelRTGI::GPUInstanceMeta) == 16, "GPUInstanceMeta must match std430 FVoxelRtGiInstanceMeta (16 bytes)");
+static_assert(sizeof(VoxelRTGI::GPUSplitEntry) == 64, "GPUSplitEntry must match std430 FVoxelRtGiSplitEntry (64 bytes)");
+static_assert(sizeof(VoxelRTGI::PackedPrimitive) == 8, "PackedPrimitive must match std430 FVoxelRtGiPrimitive (8 bytes)");
+
+} // namespace
+
+void VoxelRTGI::RenderBuffersVoxelRTGI::ensure_allocated(RenderSceneBuffersRD *p_rb, bool p_need_local_light_vis, bool p_need_water, bool p_need_debug, bool p_need_final_gather, uint32_t p_sp_tile_size) {
+	ERR_FAIL_NULL(p_rb);
+	Size2i internal_size = p_rb->get_internal_size();
+	Size2i target_half(MAX(1, internal_size.x >> 1), MAX(1, internal_size.y >> 1));
+
+	if (half_size != target_half) {
+		release_textures();
+		p_rb->clear_context(RB_SCOPE_VOXEL_RT_GI);
+		p_rb->clear_context(RB_SCOPE_VOXEL_RT_GI_FG);
+		half_size = target_half;
+	}
+
+	if (p_need_local_light_vis) {
+		if (!p_rb->has_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_LOCAL_LIGHT_VIS)) {
+			const uint32_t vis_usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+			local_light_vis = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_LOCAL_LIGHT_VIS, RD::DATA_FORMAT_R32_UINT, vis_usage, RD::TEXTURE_SAMPLES_1, half_size);
+			RD::get_singleton()->texture_clear(local_light_vis, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		} else {
+			local_light_vis = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_LOCAL_LIGHT_VIS);
+		}
+	}
+
+	if (p_need_water) {
+		if (!p_rb->has_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_WATER_DEPTH)) {
+			const RD::DataFormat depth_fmt = RenderSceneBuffersRD::get_depth_format(false, false, false);
+			const uint32_t depth_usage = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+			water_depth = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_WATER_DEPTH, depth_fmt, depth_usage, RD::TEXTURE_SAMPLES_1, half_size);
+		} else {
+			water_depth = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_WATER_DEPTH);
+		}
+
+		if (!p_rb->has_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_WATER_NR)) {
+			const uint32_t nr_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+			water_nr = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_WATER_NR, RD::DATA_FORMAT_R8G8B8A8_UNORM, nr_usage, RD::TEXTURE_SAMPLES_1, half_size);
+		} else {
+			water_nr = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_WATER_NR);
+		}
+
+		if (!p_rb->has_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_WATER_REFL)) {
+			const uint32_t refl_usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+			water_refl = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_WATER_REFL, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, refl_usage, RD::TEXTURE_SAMPLES_1, half_size);
+			RD::get_singleton()->texture_clear(water_refl, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		} else {
+			water_refl = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_WATER_REFL);
+		}
+
+		if (water_depth.is_valid() && water_nr.is_valid()) {
+			water_fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(1, water_depth, water_nr);
+		}
+	}
+
+	if (p_need_debug) {
+		if (!p_rb->has_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_DEBUG)) {
+			const uint32_t dbg_usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+			debug_tex = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_DEBUG, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, dbg_usage, RD::TEXTURE_SAMPLES_1, half_size);
+			RD::get_singleton()->texture_clear(debug_tex, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		} else {
+			debug_tex = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI, RB_TEX_VGI_DEBUG);
+		}
+	}
+
+	if (p_need_final_gather) {
+		const uint32_t target_tile = MAX(4u, p_sp_tile_size);
+		const Size2i target_uniform((half_size.x + int(target_tile) - 1) / int(target_tile), (half_size.y + int(target_tile) - 1) / int(target_tile));
+		const uint32_t target_adaptive_rows = MAX(16u, (uint32_t(target_uniform.y) + 3u) / 4u);
+		const Size2i atlas_grid(target_uniform.x, target_uniform.y + int(target_adaptive_rows));
+		const Size2i atlas_px(atlas_grid.x * 8, atlas_grid.y * 8);
+
+		const uint32_t fg_usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		const StringName *hist_names[2] = { &RB_TEX_VGI_GI_HIST0, &RB_TEX_VGI_GI_HIST1 };
+		const StringName *gbuf_names[2] = { &RB_TEX_VGI_GI_GBUF0, &RB_TEX_VGI_GI_GBUF1 };
+		const StringName *rad_names[2] = { &RB_TEX_VGI_SP_RAD0, &RB_TEX_VGI_SP_RAD1 };
+
+		if (sp_tile_size != target_tile || !p_rb->has_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_GI_RAW)) {
+			p_rb->clear_context(RB_SCOPE_VOXEL_RT_GI_FG);
+			gi_raw = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_GI_RAW, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, fg_usage, RD::TEXTURE_SAMPLES_1, half_size);
+			gi_short_ao = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_SHORT_AO, RD::DATA_FORMAT_R8G8B8A8_UNORM, fg_usage, RD::TEXTURE_SAMPLES_1, half_size);
+			RD::get_singleton()->texture_clear(gi_raw, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			RD::get_singleton()->texture_clear(gi_short_ao, Color(0.5, 1.0, 0.5, 1.0), 0, 1, 0, 1);
+
+			for (int i = 0; i < 2; i++) {
+				gi_history[i] = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI_FG, *hist_names[i], RD::DATA_FORMAT_R16G16B16A16_SFLOAT, fg_usage, RD::TEXTURE_SAMPLES_1, half_size);
+				gi_history_gbuf[i] = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI_FG, *gbuf_names[i], RD::DATA_FORMAT_R16G16B16A16_SFLOAT, fg_usage, RD::TEXTURE_SAMPLES_1, half_size);
+				probe_rad[i] = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI_FG, *rad_names[i], RD::DATA_FORMAT_R16G16B16A16_SFLOAT, fg_usage, RD::TEXTURE_SAMPLES_1, atlas_px);
+				RD::get_singleton()->texture_clear(gi_history[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
+				RD::get_singleton()->texture_clear(gi_history_gbuf[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
+				RD::get_singleton()->texture_clear(probe_rad[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
+			}
+
+			probe_pos = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_SP_POS, RD::DATA_FORMAT_R32G32B32A32_SFLOAT, fg_usage, RD::TEXTURE_SAMPLES_1, atlas_grid);
+			probe_norm = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_SP_NORM, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, fg_usage, RD::TEXTURE_SAMPLES_1, atlas_grid);
+			probe_screen_pos = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_SP_SCREEN_POS, RD::DATA_FORMAT_R16G16_UINT, fg_usage, RD::TEXTURE_SAMPLES_1, atlas_grid);
+			tile_adaptive = p_rb->create_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_SP_TILE_ADAPTIVE, RD::DATA_FORMAT_R32G32_UINT, fg_usage, RD::TEXTURE_SAMPLES_1, target_uniform);
+			RD::get_singleton()->texture_clear(probe_pos, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			RD::get_singleton()->texture_clear(probe_norm, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			RD::get_singleton()->texture_clear(probe_screen_pos, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			RD::get_singleton()->texture_clear(tile_adaptive, Color(0, 0, 0, 0), 0, 1, 0, 1);
+
+			if (!adaptive_counter_buf.is_valid()) {
+				uint32_t zeros[4] = { 0u, 0u, 0u, 0u };
+				adaptive_counter_buf = RD::get_singleton()->storage_buffer_create(sizeof(zeros), Span<uint8_t>(reinterpret_cast<uint8_t *>(zeros), sizeof(zeros)));
+			}
+
+			sp_tile_size = target_tile;
+			sp_uniform_grid = target_uniform;
+			sp_adaptive_rows = target_adaptive_rows;
+			has_history = false;
+			history_ping = 0u;
+		} else {
+			gi_raw = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_GI_RAW);
+			gi_short_ao = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_SHORT_AO);
+			for (int i = 0; i < 2; i++) {
+				gi_history[i] = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI_FG, *hist_names[i]);
+				gi_history_gbuf[i] = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI_FG, *gbuf_names[i]);
+				probe_rad[i] = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI_FG, *rad_names[i]);
+			}
+			probe_pos = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_SP_POS);
+			probe_norm = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_SP_NORM);
+			probe_screen_pos = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_SP_SCREEN_POS);
+			tile_adaptive = p_rb->get_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_SP_TILE_ADAPTIVE);
+			if (!adaptive_counter_buf.is_valid()) {
+				uint32_t zeros[4] = { 0u, 0u, 0u, 0u };
+				adaptive_counter_buf = RD::get_singleton()->storage_buffer_create(sizeof(zeros), Span<uint8_t>(reinterpret_cast<uint8_t *>(zeros), sizeof(zeros)));
+			}
+		}
+	} else if (gi_raw.is_valid() || adaptive_counter_buf.is_valid() || p_rb->has_texture(RB_SCOPE_VOXEL_RT_GI_FG, RB_TEX_VGI_GI_RAW)) {
+		p_rb->clear_context(RB_SCOPE_VOXEL_RT_GI_FG);
+		gi_raw = RID();
+		gi_short_ao = RID();
+		gi_history[0] = RID();
+		gi_history[1] = RID();
+		gi_history_gbuf[0] = RID();
+		gi_history_gbuf[1] = RID();
+		probe_rad[0] = RID();
+		probe_rad[1] = RID();
+		probe_pos = RID();
+		probe_norm = RID();
+		probe_screen_pos = RID();
+		tile_adaptive = RID();
+		_vgi_free_rid(adaptive_counter_buf);
+		sp_tile_size = 0u;
+		sp_uniform_grid = Size2i();
+		sp_adaptive_rows = 0u;
+		has_history = false;
+		history_ping = 0u;
+	}
+}
+
+void VoxelRTGI::RenderBuffersVoxelRTGI::release_textures() {
+	water_fb = RID();
+	local_light_vis = RID();
+	water_depth = RID();
+	water_nr = RID();
+	water_refl = RID();
+	debug_tex = RID();
+	gi_raw = RID();
+	gi_short_ao = RID();
+	gi_history[0] = RID();
+	gi_history[1] = RID();
+	gi_history_gbuf[0] = RID();
+	gi_history_gbuf[1] = RID();
+	probe_rad[0] = RID();
+	probe_rad[1] = RID();
+	probe_pos = RID();
+	probe_norm = RID();
+	probe_screen_pos = RID();
+	tile_adaptive = RID();
+	_vgi_free_rid(adaptive_counter_buf);
+	sp_tile_size = 0u;
+	sp_uniform_grid = Size2i();
+	sp_adaptive_rows = 0u;
+	has_history = false;
+	history_ping = 0u;
+	prev_sun_scale = -1.0f;
+	half_size = Size2i();
+}
+
+void VoxelRTGI::RenderBuffersVoxelRTGI::free_data() {
+	release_textures();
+}
+
+VoxelRTGI::VoxelRTGI() {
+	singleton = this;
+}
+
+VoxelRTGI::~VoxelRTGI() {
+	if (singleton == this) {
+		singleton = nullptr;
+	}
+}
+
+void VoxelRTGI::init() {
+	rt_supported.store(RD::get_singleton() && RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY), std::memory_order_release);
+	shaders_initialized = false;
+}
+
+void VoxelRTGI::free() {
+	LocalVector<RID> remaining = world_owner.get_owned_list();
+	for (uint32_t i = 0; i < remaining.size(); i++) {
+		world_free(remaining[i]);
+	}
+	viewport_to_world.clear();
+	{
+		MutexLock lock(viewport_rd_mutex);
+		viewport_to_water_refl_rd.clear();
+		viewport_to_debug_rd.clear();
+	}
+
+	skyvis_pipeline.free();
+	for (int i = 0; i < INJECT_VARIANT_MAX; i++) {
+		inject_pipelines[i].free();
+	}
+	for (int i = 0; i < RESOLVE_VARIANT_MAX; i++) {
+		resolve_pipelines[i].free();
+	}
+	for (int i = 0; i < SP_VARIANT_MAX; i++) {
+		screen_probe_pipelines[i].free();
+	}
+	water_refl_pipeline.free();
+
+	if (skyvis_version.is_valid()) {
+		skyvis_shader.version_free(skyvis_version);
+		skyvis_version = RID();
+	}
+	if (inject_version.is_valid()) {
+		inject_shader.version_free(inject_version);
+		inject_version = RID();
+	}
+	if (resolve_version.is_valid()) {
+		resolve_shader.version_free(resolve_version);
+		resolve_version = RID();
+	}
+	if (screen_probe_version.is_valid()) {
+		screen_probe_shader.version_free(screen_probe_version);
+		screen_probe_version = RID();
+	}
+	if (water_refl_version.is_valid()) {
+		water_refl_shader.version_free(water_refl_version);
+		water_refl_version = RID();
+	}
+
+	_vgi_free_rid(default_storage_buffer);
+	_vgi_free_rid(nearest_clamp_sampler);
+	_vgi_free_rid(linear_clamp_sampler);
+	shaders_initialized = false;
+}
+
+void VoxelRTGI::_ensure_shaders() {
+	if (shaders_initialized || !rt_supported.load(std::memory_order_acquire)) {
+		return;
+	}
+
+	bool ok = true;
+	{
+		Vector<String> modes;
+		modes.push_back("");
+		skyvis_shader.initialize(modes);
+		skyvis_version = skyvis_shader.version_create();
+		RID sh = skyvis_shader.version_get_shader(skyvis_version, 0);
+		if (sh.is_null()) {
+			ok = false;
+		} else {
+			skyvis_pipeline.create_compute_pipeline(sh);
+		}
+	}
+
+	{
+		Vector<String> modes;
+		modes.push_back("#define MODE_INJECT\n");
+		modes.push_back("#define MODE_COMMIT_SCATTER\n");
+		inject_shader.initialize(modes);
+		inject_version = inject_shader.version_create();
+		for (int i = 0; i < INJECT_VARIANT_MAX; i++) {
+			RID sh = inject_shader.version_get_shader(inject_version, i);
+			if (sh.is_null()) {
+				ok = false;
+			} else {
+				inject_pipelines[i].create_compute_pipeline(sh);
+			}
+		}
+	}
+
+	{
+		Vector<String> modes;
+		modes.push_back("");
+		modes.push_back("#define MODE_LOCAL_LIGHT_VIS\n");
+		modes.push_back("#define MODE_DEBUG_HIT\n");
+		modes.push_back("#define MODE_TEMPORAL_ACCUM\n");
+		modes.push_back("#define MODE_ATROUS_DENOISE\n");
+		resolve_shader.initialize(modes);
+		resolve_version = resolve_shader.version_create();
+		for (int i = 0; i < RESOLVE_VARIANT_MAX; i++) {
+			RID sh = resolve_shader.version_get_shader(resolve_version, i);
+			if (sh.is_null()) {
+				ok = false;
+			} else {
+				resolve_pipelines[i].create_compute_pipeline(sh);
+			}
+		}
+	}
+
+	{
+		Vector<String> modes;
+		modes.push_back("#define MODE_SP_PLACE_UNIFORM\n");
+		modes.push_back("#define MODE_SP_PLACE_ADAPTIVE\n");
+		modes.push_back("#define MODE_SP_TRACE\n");
+		modes.push_back("#define MODE_SP_FILTER\n");
+		modes.push_back("#define MODE_SP_CONVERT_IRR\n");
+		modes.push_back("#define MODE_SP_SHORT_RANGE_AO\n");
+		modes.push_back("#define MODE_SP_INTEGRATE\n");
+		screen_probe_shader.initialize(modes);
+		screen_probe_version = screen_probe_shader.version_create();
+		for (int i = 0; i < SP_VARIANT_MAX; i++) {
+			RID sh = screen_probe_shader.version_get_shader(screen_probe_version, i);
+			if (sh.is_null()) {
+				ok = false;
+			} else {
+				screen_probe_pipelines[i].create_compute_pipeline(sh);
+			}
+		}
+	}
+
+	{
+		Vector<String> modes;
+		modes.push_back("");
+		water_refl_shader.initialize(modes);
+		water_refl_version = water_refl_shader.version_create();
+		RID sh = water_refl_shader.version_get_shader(water_refl_version, 0);
+		if (sh.is_null()) {
+			ok = false;
+		} else {
+			water_refl_pipeline.create_compute_pipeline(sh);
+		}
+	}
+
+	if (!ok) {
+		ERR_PRINT("VoxelRTGI: one or more compute shaders failed to compile; disabling VoxelRTGI.");
+		rt_supported.store(false, std::memory_order_release);
+		return;
+	}
+
+	{
+		Vector<uint8_t> zeros;
+		zeros.resize(256);
+		memset(zeros.ptrw(), 0, zeros.size());
+		default_storage_buffer = RD::get_singleton()->storage_buffer_create(256, zeros);
+	}
+
+	{
+		RD::SamplerState s;
+		s.mag_filter = RD::SAMPLER_FILTER_NEAREST;
+		s.min_filter = RD::SAMPLER_FILTER_NEAREST;
+		s.mip_filter = RD::SAMPLER_FILTER_NEAREST;
+		nearest_clamp_sampler = RD::get_singleton()->sampler_create(s);
+
+		s.mag_filter = RD::SAMPLER_FILTER_LINEAR;
+		s.min_filter = RD::SAMPLER_FILTER_LINEAR;
+		s.mip_filter = RD::SAMPLER_FILTER_LINEAR;
+		linear_clamp_sampler = RD::get_singleton()->sampler_create(s);
+	}
+
+	shaders_initialized = true;
+}
+
+void VoxelRTGI::_free_proxy_entry(WorldState *p_world, ProxyEntry &p_entry) {
+	_vgi_free_rid(p_entry.blas);
+	_vgi_free_rid(p_entry.vertex_buffer);
+	_vgi_free_rid(p_entry.index_buffer);
+	if (p_entry.mat_alloc.is_valid()) {
+		_free_primitives(p_world, p_entry.mat_alloc);
+		p_entry.mat_alloc = PrimitiveAllocation();
+	}
+	p_entry.vertex_count = 0;
+	p_entry.index_count = 0;
+	p_entry.dirty_blas = false;
+}
+
+VoxelRTGI::PrimitiveAllocation VoxelRTGI::_alloc_primitives(WorldState *p_world, uint32_t p_count, const PackedPrimitive *p_data) {
+	if (p_count == 0) {
+		return PrimitiveAllocation();
+	}
+
+	uint32_t best_idx = UINT32_MAX;
+	for (uint32_t i = 0; i < p_world->primitive_free_list.size(); i++) {
+		if (p_world->primitive_free_list[i].count >= p_count) {
+			if (best_idx == UINT32_MAX || p_world->primitive_free_list[i].count < p_world->primitive_free_list[best_idx].count) {
+				best_idx = i;
+			}
+		}
+	}
+
+	PrimitiveAllocation alloc;
+	if (best_idx != UINT32_MAX) {
+		PrimitiveAllocation &free_slot = p_world->primitive_free_list[best_idx];
+		alloc.offset = free_slot.offset;
+		alloc.count = p_count;
+		free_slot.offset += p_count;
+		free_slot.count -= p_count;
+		if (free_slot.count == 0) {
+			p_world->primitive_free_list.remove_at_unordered(best_idx);
+		}
+	} else {
+		alloc.offset = p_world->primitive_bump;
+		alloc.count = p_count;
+		p_world->primitive_bump += p_count;
+	}
+
+	if (p_world->cpu_primitives.size() < p_world->primitive_bump) {
+		p_world->cpu_primitives.resize(p_world->primitive_bump);
+	}
+	if (p_data != nullptr) {
+		memcpy(p_world->cpu_primitives.ptr() + alloc.offset, p_data, p_count * sizeof(PackedPrimitive));
+	} else {
+		memset(p_world->cpu_primitives.ptr() + alloc.offset, 0, p_count * sizeof(PackedPrimitive));
+	}
+
+	if (p_world->gpu_allocated) {
+		if (p_world->primitive_bump > p_world->primitive_capacity || p_world->primitive_buffer.is_null()) {
+			const uint32_t new_cap = _vgi_next_pow2(MAX(p_world->primitive_bump, 4096u));
+			_vgi_free_rid(p_world->primitive_buffer);
+			p_world->primitive_capacity = new_cap;
+			p_world->primitive_buffer = RD::get_singleton()->storage_buffer_create(new_cap * uint32_t(sizeof(PackedPrimitive)));
+			if (p_world->primitive_bump > 0) {
+				RD::get_singleton()->buffer_update(p_world->primitive_buffer, 0, p_world->primitive_bump * uint32_t(sizeof(PackedPrimitive)), p_world->cpu_primitives.ptr());
+			}
+		} else {
+			RD::get_singleton()->buffer_update(p_world->primitive_buffer, alloc.offset * uint32_t(sizeof(PackedPrimitive)), p_count * uint32_t(sizeof(PackedPrimitive)), p_world->cpu_primitives.ptr() + alloc.offset);
+		}
+	}
+	return alloc;
+}
+
+void VoxelRTGI::_free_primitives(WorldState *p_world, PrimitiveAllocation p_alloc) {
+	if (!p_alloc.is_valid()) {
+		return;
+	}
+	p_world->primitive_free_list.push_back(p_alloc);
+}
+
+void VoxelRTGI::_release_world_gpu_resources(WorldState *p_world) {
+	ERR_FAIL_NULL(p_world);
+
+	// Free TLAS first so no BLAS is destroyed while still referenced by it.
+	_vgi_free_rid(p_world->tlas);
+	p_world->tlas_capacity = 0;
+
+	for (KeyValue<uint64_t, ProxyEntry> &E : p_world->chunks) {
+		_free_proxy_entry(p_world, E.value);
+	}
+	p_world->chunks.clear();
+
+	for (KeyValue<uint64_t, ProxyEntry> &E : p_world->shared_assets) {
+		_free_proxy_entry(p_world, E.value);
+	}
+	p_world->shared_assets.clear();
+	p_world->dynamic_instances.clear();
+
+	_vgi_free_rid(p_world->dummy_blas);
+	_vgi_free_rid(p_world->dummy_vb);
+	_vgi_free_rid(p_world->dummy_ib);
+	p_world->dummy_blas_built = false;
+
+	for (int i = 0; i < 2; i++) {
+		_vgi_free_rid(p_world->edge_mask_3d[i]);
+		_vgi_free_rid(p_world->sky_vis_3d[i]);
+		_vgi_free_rid(p_world->sh_r_3d[i]);
+		_vgi_free_rid(p_world->sh_g_3d[i]);
+		_vgi_free_rid(p_world->sh_b_3d[i]);
+		p_world->cpu_edge_masks_bytes[i].clear();
+		p_world->edge_mask_dirty[i] = false;
+	}
+
+	_vgi_free_rid(p_world->primitive_buffer);
+	p_world->primitive_capacity = 0;
+	p_world->primitive_bump = 0;
+	p_world->primitive_free_list.clear();
+	p_world->cpu_primitives.clear();
+
+	_vgi_free_rid(p_world->emissive_palette_buffer);
+
+	_vgi_free_rid(p_world->instance_meta_buffer);
+	p_world->instance_meta_capacity = 0;
+	p_world->tlas_instances_scratch.clear();
+	p_world->instance_meta_scratch.clear();
+
+	_vgi_free_rid(p_world->split_lookup_buffer);
+	p_world->split_lookup_mask = 0;
+	_vgi_free_rid(p_world->split_pool_buffer);
+	p_world->split_key_to_slot.clear();
+	p_world->split_free_slots.clear();
+	p_world->split_next_slot = 0;
+
+	_vgi_free_rid(p_world->active_cell_buffer);
+	p_world->active_cell_capacity = 0;
+	p_world->active_cell_count = 0;
+	_vgi_free_rid(p_world->skyvis_work_buffer);
+	p_world->skyvis_work_capacity = 0;
+	p_world->skyvis_pending_count = 0;
+	p_world->skyvis_pending_items.clear();
+
+	_vgi_free_rid(p_world->staging_buffer);
+	_vgi_free_rid(p_world->staging_counter_buffer);
+
+	_vgi_free_rid(p_world->local_lights_buffer);
+	p_world->local_lights_capacity = 0;
+	_vgi_free_rid(p_world->light_grid_buffer);
+	p_world->light_grid_capacity = 0;
+	_vgi_free_rid(p_world->view_light_map_buffer);
+	p_world->view_light_map_capacity = 0;
+
+	_vgi_free_rid(p_world->frame_params_ubo);
+
+	p_world->last_water_refl_rd = RID();
+	p_world->last_debug_tex_rd = RID();
+	p_world->tlas_valid = false;
+	p_world->tlas_dirty = false;
+	p_world->active_lists_dirty = false;
+	p_world->split_tables_dirty = false;
+	p_world->light_grid_dirty = false;
+	p_world->gpu_allocated = false;
+}
+
+void VoxelRTGI::_ensure_world_gpu_resources(WorldState *p_world) {
+	ERR_FAIL_NULL(p_world);
+	if (!rt_supported.load(std::memory_order_acquire) || p_world->force_no_rt_fallback || !p_world->config.enabled || p_world->config.tier == TIER_OFF) {
+		return;
+	}
+	_ensure_shaders();
+	if (!shaders_initialized || !rt_supported.load(std::memory_order_acquire) || p_world->gpu_allocated) {
+		return;
+	}
+
+	const Vector3i dims[2] = { p_world->config.l0_dims, p_world->config.l1_dims };
+	for (int lvl = 0; lvl < 2; lvl++) {
+		ERR_FAIL_COND(dims[lvl].x <= 0 || dims[lvl].y <= 0 || dims[lvl].z <= 0);
+		const uint64_t total_cells = uint64_t(dims[lvl].x) * uint64_t(dims[lvl].y) * uint64_t(dims[lvl].z);
+		p_world->cpu_edge_masks_bytes[lvl].resize(int64_t(total_cells * sizeof(uint16_t)));
+		memset(p_world->cpu_edge_masks_bytes[lvl].ptrw(), 0, p_world->cpu_edge_masks_bytes[lvl].size());
+		p_world->edge_mask_dirty[lvl] = true;
+
+		RD::TextureFormat tf_mask;
+		tf_mask.texture_type = RD::TEXTURE_TYPE_3D;
+		tf_mask.format = RD::DATA_FORMAT_R16_UINT;
+		tf_mask.width = uint32_t(dims[lvl].x);
+		tf_mask.height = uint32_t(dims[lvl].y);
+		tf_mask.depth = uint32_t(dims[lvl].z);
+		tf_mask.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		p_world->edge_mask_3d[lvl] = RD::get_singleton()->texture_create(tf_mask, RD::TextureView());
+		RD::get_singleton()->texture_clear(p_world->edge_mask_3d[lvl], Color(0, 0, 0, 0), 0, 1, 0, 1);
+
+		RD::TextureFormat tf_sky;
+		tf_sky.texture_type = RD::TEXTURE_TYPE_3D;
+		tf_sky.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+		tf_sky.width = uint32_t(dims[lvl].x);
+		tf_sky.height = uint32_t(dims[lvl].y);
+		tf_sky.depth = uint32_t(dims[lvl].z);
+		tf_sky.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		p_world->sky_vis_3d[lvl] = RD::get_singleton()->texture_create(tf_sky, RD::TextureView());
+		RD::get_singleton()->texture_clear(p_world->sky_vis_3d[lvl], Color(0, 0.5f, 1.0f, 0.5f), 0, 1, 0, 1);
+
+		RD::TextureFormat tf_sh = tf_sky;
+		tf_sh.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+		p_world->sh_r_3d[lvl] = RD::get_singleton()->texture_create(tf_sh, RD::TextureView());
+		p_world->sh_g_3d[lvl] = RD::get_singleton()->texture_create(tf_sh, RD::TextureView());
+		p_world->sh_b_3d[lvl] = RD::get_singleton()->texture_create(tf_sh, RD::TextureView());
+		RD::get_singleton()->texture_clear(p_world->sh_r_3d[lvl], Color(0, 0, 0, 0), 0, 1, 0, 1);
+		RD::get_singleton()->texture_clear(p_world->sh_g_3d[lvl], Color(0, 0, 0, 0), 0, 1, 0, 1);
+		RD::get_singleton()->texture_clear(p_world->sh_b_3d[lvl], Color(0, 0, 0, 0), 0, 1, 0, 1);
+	}
+
+	// Emissive palette (64 vec4 RGBA entries).
+	if (p_world->emissive_palette_data.is_empty()) {
+		p_world->emissive_palette_data.resize(64 * 4);
+		memset(p_world->emissive_palette_data.ptr(), 0, p_world->emissive_palette_data.size() * sizeof(float));
+	}
+	Vector<uint8_t> pal_bytes;
+	pal_bytes.resize(p_world->emissive_palette_data.size() * sizeof(float));
+	memcpy(pal_bytes.ptrw(), p_world->emissive_palette_data.ptr(), pal_bytes.size());
+	p_world->emissive_palette_buffer = RD::get_singleton()->storage_buffer_create(uint32_t(pal_bytes.size()), pal_bytes);
+
+	// Split lookup & pool.
+	const uint32_t split_cap = MAX(256u, p_world->config.split_pool_capacity);
+	const uint32_t lookup_len = _vgi_next_pow2(split_cap * 2u);
+	p_world->split_lookup_mask = lookup_len - 1u;
+	Vector<uint8_t> lookup_init;
+	lookup_init.resize(int64_t(lookup_len) * 8);
+	memset(lookup_init.ptrw(), 0xFF, lookup_init.size());
+	p_world->split_lookup_buffer = RD::get_singleton()->storage_buffer_create(uint32_t(lookup_init.size()), lookup_init);
+
+	Vector<uint8_t> split_pool_init;
+	split_pool_init.resize(int64_t(split_cap) * sizeof(GPUSplitEntry));
+	memset(split_pool_init.ptrw(), 0, split_pool_init.size());
+	p_world->split_pool_buffer = RD::get_singleton()->storage_buffer_create(uint32_t(split_pool_init.size()), split_pool_init);
+
+	// Staging buffer + counter.
+	const uint32_t staging_cap = MAX(4096u, p_world->config.staging_capacity);
+	p_world->staging_buffer = RD::get_singleton()->storage_buffer_create(staging_cap * uint32_t(sizeof(StagingEntryCPU)));
+	p_world->staging_counter_buffer = RD::get_singleton()->storage_buffer_create(16);
+
+	// Frame UBO.
+	p_world->frame_params_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(FrameParamsUBO));
+
+	// Dummy 1-triangle BLAS + TLAS so accelerationStructureEXT descriptors are always valid.
+	{
+		const float dummy_verts[9] = { 0.0f, -10000.0f, 0.0f, 0.01f, -10000.0f, 0.0f, 0.0f, -10000.0f, 0.01f };
+		const uint32_t dummy_idx[3] = { 0u, 1u, 2u };
+		Vector<uint8_t> vb_bytes;
+		vb_bytes.resize(sizeof(dummy_verts));
+		memcpy(vb_bytes.ptrw(), dummy_verts, sizeof(dummy_verts));
+		Vector<uint8_t> ib_bytes;
+		ib_bytes.resize(sizeof(dummy_idx));
+		memcpy(ib_bytes.ptrw(), dummy_idx, sizeof(dummy_idx));
+
+		p_world->dummy_vb = RD::get_singleton()->vertex_buffer_create(vb_bytes.size(), Span<uint8_t>(vb_bytes.ptrw(), vb_bytes.size()), RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+		p_world->dummy_ib = RD::get_singleton()->index_buffer_create(3, RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(ib_bytes.ptrw(), ib_bytes.size()), false, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+
+		RD::AccelerationStructureGeometry geom;
+		geom.type = RD::AccelerationStructureGeometry::TYPE_TRIANGLES;
+		geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
+		geom.geometry.triangles.vertex_buffer = p_world->dummy_vb;
+		geom.geometry.triangles.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
+		geom.geometry.triangles.vertex_stride = 12;
+		geom.geometry.triangles.vertex_count = 3;
+		geom.geometry.triangles.index_buffer = p_world->dummy_ib;
+		geom.geometry.triangles.index_count = 3;
+		p_world->dummy_blas = RD::get_singleton()->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+		p_world->dummy_blas_built = false;
+		p_world->tlas_capacity = 64u;
+		p_world->tlas = RD::get_singleton()->tlas_create(p_world->tlas_capacity, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	}
+
+	if (p_world->primitive_bump > 0) {
+		const uint32_t prim_cap = _vgi_next_pow2(MAX(p_world->primitive_bump, 4096u));
+		p_world->primitive_capacity = prim_cap;
+		p_world->primitive_buffer = RD::get_singleton()->storage_buffer_create(prim_cap * uint32_t(sizeof(PackedPrimitive)));
+		RD::get_singleton()->buffer_update(p_world->primitive_buffer, 0, p_world->primitive_bump * uint32_t(sizeof(PackedPrimitive)), p_world->cpu_primitives.ptr());
+	}
+
+	p_world->gpu_allocated = true;
+	p_world->tlas_dirty = true;
+	p_world->active_lists_dirty = true;
+	p_world->split_tables_dirty = true;
+	p_world->light_grid_dirty = true;
+}
+
+void VoxelRTGI::_rebuild_acceleration_structures(WorldState *p_world) {
+	if (!p_world->tlas_dirty || !p_world->gpu_allocated) {
+		return;
+	}
+
+	LocalVector<RID> blas_builds;
+	p_world->tlas_instances_scratch.clear();
+	p_world->instance_meta_scratch.clear();
+
+	auto enqueue_proxy = [&](ProxyEntry &r_entry, const Transform3D &p_xform_m, uint32_t p_override_albedo) {
+		if (r_entry.index_count < 3 || r_entry.vertex_count < 3 || r_entry.vertex_buffer.is_null() || r_entry.index_buffer.is_null()) {
+			return;
+		}
+		if (r_entry.dirty_blas && r_entry.blas.is_valid()) {
+			blas_builds.push_back(r_entry.blas);
+			r_entry.dirty_blas = false;
+		}
+		if (r_entry.blas.is_null()) {
+			return;
+		}
+		const uint32_t inst_idx = p_world->instance_meta_scratch.size();
+		GPUInstanceMeta meta;
+		meta.material_offset = r_entry.mat_alloc.offset;
+		meta.material_count = r_entry.mat_alloc.count;
+		meta.packed_albedo_flags = p_override_albedo;
+		meta.pad0 = 0;
+		p_world->instance_meta_scratch.push_back(meta);
+
+		RD::AccelerationStructureInstance inst;
+		inst.transform = p_xform_m;
+		inst.id = inst_idx;
+		inst.mask = 0xFF;
+		inst.hit_sbt_range = RD::HitShaderBindingTableRange(1ULL << 32);
+		inst.flags = RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT;
+		inst.blas = r_entry.blas;
+		p_world->tlas_instances_scratch.push_back(inst);
+	};
+
+	for (KeyValue<uint64_t, ProxyEntry> &E : p_world->chunks) {
+		enqueue_proxy(E.value, Transform3D(), 0u);
+	}
+
+	for (const KeyValue<uint64_t, DynamicInstanceRecord> &E : p_world->dynamic_instances) {
+		ProxyEntry *asset = p_world->shared_assets.getptr(E.value.asset_key);
+		if (asset != nullptr) {
+			enqueue_proxy(*asset, E.value.transform_m, E.value.packed_albedo_flags);
+		}
+	}
+
+	const uint32_t real_count = p_world->tlas_instances_scratch.size();
+	p_world->tlas_valid = real_count > 0;
+
+	RD::get_singleton()->draw_command_begin_label("VoxelRTGI.BuildAS");
+
+	if (real_count == 0) {
+		// Keep a masked-out dummy instance so TLAS stays valid in descriptors while has_tlas flag stays 0.
+		if (p_world->dummy_blas.is_valid() && p_world->tlas.is_valid()) {
+			if (!p_world->dummy_blas_built) {
+				blas_builds.push_back(p_world->dummy_blas);
+				p_world->dummy_blas_built = true;
+			}
+			RD::AccelerationStructureInstance dummy_inst;
+			dummy_inst.transform = Transform3D();
+			dummy_inst.id = 0;
+			dummy_inst.mask = 0x00;
+			dummy_inst.hit_sbt_range = RD::HitShaderBindingTableRange(1ULL << 32);
+			dummy_inst.blas = p_world->dummy_blas;
+			p_world->tlas_instances_scratch.push_back(dummy_inst);
+
+			RD::TLASBuild tb;
+			tb.tlas = p_world->tlas;
+			tb.instances = Span<RD::AccelerationStructureInstance>(p_world->tlas_instances_scratch.ptr(), p_world->tlas_instances_scratch.size());
+			RD::TLASBuild tlas_arr[1] = { tb };
+			Error err = RD::get_singleton()->acceleration_structure_build_batch(Span<RID>(blas_builds.ptr(), blas_builds.size()), Span<RID>(), Span<RD::TLASBuild>(tlas_arr, 1));
+			if (err == OK) {
+				RD::get_singleton()->untracked_barrier();
+			}
+		}
+		RD::get_singleton()->draw_command_end_label();
+		p_world->tlas_dirty = false;
+		return;
+	}
+
+	if (real_count > p_world->tlas_capacity || p_world->tlas.is_null()) {
+		_vgi_free_rid(p_world->tlas);
+		p_world->tlas_capacity = _vgi_next_pow2(MAX(real_count, 64u));
+		p_world->tlas = RD::get_singleton()->tlas_create(p_world->tlas_capacity, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+		if (p_world->tlas.is_null()) {
+			RD::get_singleton()->draw_command_end_label();
+			ERR_FAIL_COND(p_world->tlas.is_null());
+		}
+	}
+
+	_vgi_ensure_storage_buffer<GPUInstanceMeta>(p_world->instance_meta_buffer, p_world->instance_meta_capacity, real_count);
+	RD::get_singleton()->buffer_update(p_world->instance_meta_buffer, 0, real_count * uint32_t(sizeof(GPUInstanceMeta)), p_world->instance_meta_scratch.ptr());
+
+	RD::TLASBuild tb;
+	tb.tlas = p_world->tlas;
+	tb.instances = Span<RD::AccelerationStructureInstance>(p_world->tlas_instances_scratch.ptr(), p_world->tlas_instances_scratch.size());
+	RD::TLASBuild tlas_arr[1] = { tb };
+
+	Error err = RD::get_singleton()->acceleration_structure_build_batch(Span<RID>(blas_builds.ptr(), blas_builds.size()), Span<RID>(), Span<RD::TLASBuild>(tlas_arr, 1));
+	if (err != OK) {
+		p_world->tlas_valid = false;
+		WARN_PRINT("VoxelRTGI: acceleration_structure_build_batch returned error " + itos(err));
+	} else {
+		RD::get_singleton()->untracked_barrier();
+	}
+	RD::get_singleton()->draw_command_end_label();
+	p_world->tlas_dirty = false;
+}
+
+void VoxelRTGI::_rebuild_light_grid(WorldState *p_world) {
+	if (!p_world->light_grid_dirty || !p_world->gpu_allocated) {
+		return;
+	}
+
+	const uint32_t light_count = p_world->cpu_lights.size();
+	p_world->light_rid_to_index.clear();
+	for (uint32_t i = 0; i < light_count; i++) {
+		p_world->light_rid_to_index.insert(p_world->cpu_lights[i].light_rid_id, i);
+	}
+
+	// Derive 8m bin grid covering the active L1 extents (up to 32x8x32 = 8192 bins).
+	const float bin_size = MAX(p_world->light_grid_cell_size_m, 4.0f);
+	const Vector3 l1_span = Vector3(p_world->config.l1_dims) * p_world->config.l1_cell_size_m;
+	p_world->light_grid_origin_m = p_world->frame_params.anchor_l1_m;
+	p_world->light_grid_dims = Vector3i(
+			CLAMP(int32_t(Math::ceil(l1_span.x / bin_size)), 1, 32),
+			CLAMP(int32_t(Math::ceil(l1_span.y / bin_size)), 1, 16),
+			CLAMP(int32_t(Math::ceil(l1_span.z / bin_size)), 1, 32));
+
+	const uint32_t bin_count = uint32_t(p_world->light_grid_dims.x) * uint32_t(p_world->light_grid_dims.y) * uint32_t(p_world->light_grid_dims.z);
+	const uint32_t grid_ints = bin_count * VGI_LIGHT_GRID_BIN_STRIDE;
+
+	if (light_count > 0) {
+		_vgi_ensure_storage_buffer<GPULight>(p_world->local_lights_buffer, p_world->local_lights_capacity, light_count);
+		LocalVector<GPULight> gpu_lights;
+		gpu_lights.resize(light_count);
+
+		// Assign up to 32 shadow slots to lights closest to L0 center (or sorted order supplied by caller).
+		for (uint32_t i = 0; i < light_count; i++) {
+			const LightRecord &src = p_world->cpu_lights[i];
+			GPULight &dst = gpu_lights[i];
+			dst.position_m[0] = src.position_m.x;
+			dst.position_m[1] = src.position_m.y;
+			dst.position_m[2] = src.position_m.z;
+			dst.radius_m = src.radius_m;
+			dst.color[0] = src.color.x;
+			dst.color[1] = src.color.y;
+			dst.color[2] = src.color.z;
+			dst.attenuation = src.attenuation;
+			dst.direction[0] = src.direction.x;
+			dst.direction[1] = src.direction.y;
+			dst.direction[2] = src.direction.z;
+			dst.cos_outer = src.cos_outer;
+			dst.cone_scale = src.cone_scale;
+			dst.emissive_core_radius_m = src.emissive_core_radius_m;
+			dst.flags = src.flags;
+			dst.shadow_slot = (p_world->config.local_light_shadow_enabled && (src.flags & 2u) != 0u && i < p_world->config.max_shadowed_lights && i < VGI_MAX_SHADOWED_LIGHTS)
+					? i
+					: UINT32_MAX;
+		}
+		RD::get_singleton()->buffer_update(p_world->local_lights_buffer, 0, light_count * uint32_t(sizeof(GPULight)), gpu_lights.ptr());
+	}
+
+	_vgi_ensure_storage_buffer<uint32_t>(p_world->light_grid_buffer, p_world->light_grid_capacity, grid_ints);
+	LocalVector<uint32_t> bins;
+	bins.resize(grid_ints);
+	memset(bins.ptr(), 0xFF, grid_ints * sizeof(uint32_t));
+
+	const Vector3 origin = p_world->light_grid_origin_m;
+	const Vector3i gdims = p_world->light_grid_dims;
+	for (uint32_t li = 0; li < light_count; li++) {
+		const LightRecord &l = p_world->cpu_lights[li];
+		const float r = MAX(l.radius_m, 0.1f);
+		const Vector3 rel_min = (l.position_m - Vector3(r, r, r) - origin) / bin_size;
+		const Vector3 rel_max = (l.position_m + Vector3(r, r, r) - origin) / bin_size;
+		const int32_t x0 = MAX(0, int32_t(Math::floor(rel_min.x)));
+		const int32_t y0 = MAX(0, int32_t(Math::floor(rel_min.y)));
+		const int32_t z0 = MAX(0, int32_t(Math::floor(rel_min.z)));
+		const int32_t x1 = MIN(gdims.x - 1, int32_t(Math::floor(rel_max.x)));
+		const int32_t y1 = MIN(gdims.y - 1, int32_t(Math::floor(rel_max.y)));
+		const int32_t z1 = MIN(gdims.z - 1, int32_t(Math::floor(rel_max.z)));
+		for (int32_t bz = z0; bz <= z1; bz++) {
+			for (int32_t by = y0; by <= y1; by++) {
+				for (int32_t bx = x0; bx <= x1; bx++) {
+					const uint32_t base = (uint32_t((bz * gdims.y + by) * gdims.x + bx)) * VGI_LIGHT_GRID_BIN_STRIDE;
+					for (uint32_t s = 0; s < VGI_LIGHT_GRID_BIN_STRIDE; s++) {
+						if (bins[base + s] == UINT32_MAX) {
+							bins[base + s] = li;
+							break;
+						}
+					}
+				}
+			}
+		}
+	}
+	RD::get_singleton()->buffer_update(p_world->light_grid_buffer, 0, grid_ints * uint32_t(sizeof(uint32_t)), bins.ptr());
+	p_world->light_grid_dirty = false;
+}
+
+void VoxelRTGI::_rebuild_active_and_skyvis_lists(WorldState *p_world) {
+	if (!p_world->gpu_allocated) {
+		return;
+	}
+
+	if (p_world->split_tables_dirty) {
+		const uint32_t table_len = p_world->split_lookup_mask + 1u;
+		LocalVector<uint32_t> table_u32;
+		table_u32.resize(table_len * 2u);
+		memset(table_u32.ptr(), 0xFF, table_u32.size() * sizeof(uint32_t));
+		for (const KeyValue<uint32_t, uint32_t> &E : p_world->split_key_to_slot) {
+			uint32_t idx = _vgi_hash_u32(E.key) & p_world->split_lookup_mask;
+			for (uint32_t step = 0; step < 8u; step++) {
+				const uint32_t probe = (idx + step) & p_world->split_lookup_mask;
+				if (table_u32[probe * 2u] == UINT32_MAX || table_u32[probe * 2u] == E.key) {
+					table_u32[probe * 2u] = E.key;
+					table_u32[probe * 2u + 1u] = E.value;
+					break;
+				}
+			}
+		}
+		RD::get_singleton()->buffer_update(p_world->split_lookup_buffer, 0, table_u32.size() * uint32_t(sizeof(uint32_t)), table_u32.ptr());
+		p_world->split_tables_dirty = false;
+	}
+
+	if (!p_world->active_lists_dirty) {
+		return;
+	}
+
+	const Vector3i dims[2] = { p_world->config.l0_dims, p_world->config.l1_dims };
+	const Vector3i anchor_cells[2] = {
+		_vgi_anchor_cell(p_world->frame_params.anchor_l0_m, p_world->config.l0_cell_size_m),
+		_vgi_anchor_cell(p_world->frame_params.anchor_l1_m, p_world->config.l1_cell_size_m)
+	};
+
+	LocalVector<uint64_t> active_items;
+	active_items.reserve(16384);
+
+	for (uint32_t lvl = 0; lvl < 2u; lvl++) {
+		const uint16_t *masks = reinterpret_cast<const uint16_t *>(p_world->cpu_edge_masks_bytes[lvl].ptr());
+		const Vector3i d = dims[lvl];
+		const Vector3i ac = anchor_cells[lvl];
+		for (int32_t z = 0; z < d.z; z++) {
+			for (int32_t y = 0; y < d.y; y++) {
+				for (int32_t x = 0; x < d.x; x++) {
+					const Vector3i lc(x, y, z);
+					const Vector3i wc = ac + lc;
+					const Vector3i tc = _vgi_world_to_texel(wc, d);
+					const uint16_t m = masks[_vgi_cell_flat_index(tc, d)];
+					if ((m & VGI_CELL_VALID_BIT) == 0u || (m & VGI_CELL_SOLID_BIT) != 0u) {
+						continue;
+					}
+					// Put fast-tick dirty cells at the front or keep logical items ready for inject round-robin.
+					const uint32_t p0 = _vgi_pack_logical_work_item(lc, lvl, 0u);
+					active_items.push_back(uint64_t(p0) | (uint64_t(UINT32_MAX) << 32));
+					if ((m & VGI_SPLIT_MASK_BITS) != 0u) {
+						const uint32_t key = _vgi_pack_split_key(wc, lvl);
+						const uint32_t *slot_ptr = p_world->split_key_to_slot.getptr(key);
+						if (slot_ptr != nullptr) {
+							const uint32_t p1 = _vgi_pack_logical_work_item(lc, lvl, 1u);
+							active_items.push_back(uint64_t(p1) | (uint64_t(*slot_ptr) << 32));
+						}
+					}
+				}
+			}
+		}
+	}
+
+	p_world->active_cell_count = active_items.size();
+	if (p_world->active_cell_count > 0) {
+		_vgi_ensure_storage_buffer<uint64_t>(p_world->active_cell_buffer, p_world->active_cell_capacity, p_world->active_cell_count);
+		RD::get_singleton()->buffer_update(p_world->active_cell_buffer, 0, p_world->active_cell_count * uint32_t(sizeof(uint64_t)), active_items.ptr());
+		if (p_world->inject_cursor >= p_world->active_cell_count) {
+			p_world->inject_cursor = 0;
+		}
+	} else {
+		p_world->inject_cursor = 0;
+	}
+	p_world->active_lists_dirty = false;
+}
+
+void VoxelRTGI::_dispatch_skyvis_and_inject(WorldState *p_world) {
+	if (!p_world->gpu_allocated || p_world->frame_params.pause_freeze) {
+		return;
+	}
+
+	RD *rd = RD::get_singleton();
+
+	// 1. Upload coalesced dirty edge masks if modified since last frame.
+	for (int lvl = 0; lvl < 2; lvl++) {
+		if (p_world->edge_mask_dirty[lvl]) {
+			rd->texture_update(p_world->edge_mask_3d[lvl], 0, p_world->cpu_edge_masks_bytes[lvl]);
+			p_world->edge_mask_dirty[lvl] = false;
+		}
+	}
+
+	const uint32_t skyvis_dispatch = MIN(p_world->frame_params.skyvis_budget, p_world->skyvis_pending_count);
+	const uint32_t inject_dispatch = (p_world->active_cell_count > 0) ? MIN(p_world->frame_params.inject_budget, p_world->active_cell_count) : 0u;
+	if (skyvis_dispatch == 0u && inject_dispatch == 0u) {
+		return;
+	}
+
+	RID inst_meta_buf = p_world->instance_meta_buffer.is_valid() ? p_world->instance_meta_buffer : default_storage_buffer;
+	RID prim_buf = p_world->primitive_buffer.is_valid() ? p_world->primitive_buffer : default_storage_buffer;
+	RID light_buf = p_world->local_lights_buffer.is_valid() ? p_world->local_lights_buffer : default_storage_buffer;
+	RID light_grid_buf = p_world->light_grid_buffer.is_valid() ? p_world->light_grid_buffer : default_storage_buffer;
+	RID active_buf = p_world->active_cell_buffer.is_valid() ? p_world->active_cell_buffer : default_storage_buffer;
+
+	if (skyvis_dispatch > 0u) {
+		_vgi_ensure_storage_buffer<uint64_t>(p_world->skyvis_work_buffer, p_world->skyvis_work_capacity, skyvis_dispatch);
+		const uint32_t start_idx = p_world->skyvis_pending_items.size() - skyvis_dispatch;
+		rd->buffer_update(p_world->skyvis_work_buffer, 0, skyvis_dispatch * uint32_t(sizeof(uint64_t)), p_world->skyvis_pending_items.ptr() + start_idx);
+		p_world->skyvis_pending_items.resize(start_idx);
+		p_world->skyvis_pending_count = p_world->skyvis_pending_items.size();
+
+		LocalVector<RD::Uniform> uniforms;
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p_world->frame_params_ubo));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 1, p_world->tlas));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, inst_meta_buf));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, prim_buf));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_world->emissive_palette_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_world->skyvis_work_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, p_world->edge_mask_3d[0]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, p_world->edge_mask_3d[1]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, p_world->sky_vis_3d[0]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, p_world->sky_vis_3d[1]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, p_world->split_pool_buffer));
+
+		RID shader_rd = skyvis_shader.version_get_shader(skyvis_version, 0);
+		RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+		rd->draw_command_begin_label("VoxelRTGI.SkyVis");
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, skyvis_pipeline.get_rid());
+		rd->compute_list_bind_uniform_set(cl, uset, 0);
+		rd->compute_list_dispatch_threads(cl, skyvis_dispatch, 1, 1);
+		rd->compute_list_end();
+		rd->draw_command_end_label();
+	}
+
+	if (inject_dispatch > 0u) {
+		const uint32_t zero_counter[4] = { 0u, 0u, 0u, 0u };
+		rd->buffer_update(p_world->staging_counter_buffer, 0, 16, zero_counter);
+
+		{
+			LocalVector<RD::Uniform> uniforms;
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p_world->frame_params_ubo));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 1, p_world->tlas));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, inst_meta_buf));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, prim_buf));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_world->emissive_palette_buffer));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, p_world->edge_mask_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, p_world->edge_mask_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, p_world->sky_vis_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, p_world->sky_vis_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, p_world->sh_r_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, p_world->sh_g_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, p_world->sh_b_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, p_world->sh_r_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, p_world->sh_g_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 14, p_world->sh_b_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, p_world->split_lookup_buffer));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, p_world->split_pool_buffer));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, active_buf));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, light_buf));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, light_grid_buf));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, p_world->staging_buffer));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 21, p_world->staging_counter_buffer));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 22, nearest_clamp_sampler));
+
+			uint32_t push[4] = { p_world->split_lookup_mask, p_world->active_cell_count, 0u, 0u };
+			RID shader_rd = inject_shader.version_get_shader(inject_version, INJECT_VARIANT_INJECT);
+			RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+			rd->draw_command_begin_label("VoxelRTGI.Inject");
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, inject_pipelines[INJECT_VARIANT_INJECT].get_rid());
+			rd->compute_list_bind_uniform_set(cl, uset, 0);
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+			rd->compute_list_dispatch_threads(cl, inject_dispatch, 1, 1);
+			rd->compute_list_end();
+			rd->draw_command_end_label();
+		}
+
+		// Commit staging entries back to authoritative 3D SH textures + SplitPool.
+		{
+			LocalVector<RD::Uniform> uniforms;
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p_world->frame_params_ubo));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, p_world->staging_buffer));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, p_world->staging_counter_buffer));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, p_world->sh_r_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_world->sh_g_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, p_world->sh_b_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, p_world->sh_r_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, p_world->sh_g_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, p_world->sh_b_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, p_world->split_pool_buffer));
+
+			RID shader_rd = inject_shader.version_get_shader(inject_version, INJECT_VARIANT_COMMIT);
+			RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+			rd->draw_command_begin_label("VoxelRTGI.Commit");
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, inject_pipelines[INJECT_VARIANT_COMMIT].get_rid());
+			rd->compute_list_bind_uniform_set(cl, uset, 0);
+			rd->compute_list_dispatch_threads(cl, inject_dispatch, 1, 1);
+			rd->compute_list_end();
+			rd->draw_command_end_label();
+		}
+
+		p_world->inject_cursor = (p_world->inject_cursor + inject_dispatch) % p_world->active_cell_count;
+	}
+}
+
+void VoxelRTGI::_store_transform_mat4(const Transform3D &p_xform, float *r_out) {
+	MaterialStorage::store_transform(p_xform, r_out);
+}
+
+void VoxelRTGI::_store_projection_mat4(const Projection &p_proj, float *r_out) {
+	MaterialStorage::store_camera(p_proj, r_out);
+}
+
+RID VoxelRTGI::world_create() {
+	RID rid = world_owner.make_rid();
+	return rid;
+}
+
+void VoxelRTGI::world_free(RID p_world) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+
+	_release_world_gpu_resources(world);
+
+	LocalVector<RID> stale_vps;
+	for (const KeyValue<RID, RID> &E : viewport_to_world) {
+		if (E.value == p_world) {
+			stale_vps.push_back(E.key);
+		}
+	}
+	{
+		MutexLock lock(viewport_rd_mutex);
+		for (uint32_t i = 0; i < stale_vps.size(); i++) {
+			viewport_to_world.erase(stale_vps[i]);
+			viewport_to_water_refl_rd.erase(stale_vps[i]);
+			viewport_to_debug_rd.erase(stale_vps[i]);
+		}
+	}
+
+	world_owner.free(p_world);
+}
+
+void VoxelRTGI::viewport_bind_world(RID p_viewport, RID p_world) {
+	ERR_FAIL_COND(p_viewport.is_null());
+	if (p_world.is_null()) {
+		viewport_to_world.erase(p_viewport);
+		MutexLock lock(viewport_rd_mutex);
+		viewport_to_water_refl_rd.erase(p_viewport);
+		viewport_to_debug_rd.erase(p_viewport);
+		return;
+	}
+	ERR_FAIL_COND(!world_owner.owns(p_world));
+	viewport_to_world.insert(p_viewport, p_world);
+}
+
+RID VoxelRTGI::viewport_get_world(RID p_viewport) const {
+	const RID *w = viewport_to_world.getptr(p_viewport);
+	return w != nullptr ? *w : RID();
+}
+
+void VoxelRTGI::world_set_config(RID p_world, const Config &p_config) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+
+	const bool was_active = world->config.enabled && world->config.tier != TIER_OFF && !world->force_no_rt_fallback;
+	const bool now_active = p_config.enabled && p_config.tier != TIER_OFF && !world->force_no_rt_fallback && rt_supported.load(std::memory_order_acquire);
+	const bool dims_changed = world->config.l0_dims != p_config.l0_dims ||
+			world->config.l1_dims != p_config.l1_dims ||
+			world->config.split_pool_capacity != p_config.split_pool_capacity ||
+			world->config.staging_capacity != p_config.staging_capacity;
+
+	world->config = p_config;
+
+	if (!now_active) {
+		if (world->gpu_allocated) {
+			_release_world_gpu_resources(world);
+		}
+		MutexLock lock(viewport_rd_mutex);
+		for (const KeyValue<RID, RID> &E : viewport_to_world) {
+			if (E.value == p_world) {
+				viewport_to_water_refl_rd.erase(E.key);
+				viewport_to_debug_rd.erase(E.key);
+			}
+		}
+		return;
+	}
+
+	if (was_active && dims_changed && world->gpu_allocated) {
+		_release_world_gpu_resources(world);
+	}
+	_ensure_world_gpu_resources(world);
+}
+
+void VoxelRTGI::world_set_frame_params(RID p_world, const FrameParams &p_params) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+	const bool l1_anchor_changed = world->frame_params.anchor_l1_m != p_params.anchor_l1_m;
+	const bool l0_anchor_changed = world->frame_params.anchor_l0_m != p_params.anchor_l0_m;
+	world->frame_params = p_params;
+	if (l1_anchor_changed) {
+		world->light_grid_dirty = true;
+	}
+	if (l0_anchor_changed || l1_anchor_changed) {
+		world->active_lists_dirty = true;
+	}
+}
+
+void VoxelRTGI::world_set_debug_mode(RID p_world, uint32_t p_mode, const Color &p_fixed_color) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+	world->debug_mode = p_mode;
+	world->fixed_debug_color = p_fixed_color;
+}
+
+void VoxelRTGI::world_set_force_no_rt_fallback(RID p_world, bool p_force) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+	world->force_no_rt_fallback = p_force;
+	if (p_force && world->gpu_allocated) {
+		_release_world_gpu_resources(world);
+	}
+}
+
+void VoxelRTGI::world_upsert_chunk_proxy(RID p_world, uint64_t p_chunk_key, const PackedByteArray &p_vertices_bytes, const PackedByteArray &p_indices_bytes, const PackedByteArray &p_primitives_bytes) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+	_ensure_world_gpu_resources(world);
+	if (!world->gpu_allocated) {
+		return;
+	}
+
+	ProxyEntry *existing = world->chunks.getptr(p_chunk_key);
+	if (existing != nullptr) {
+		_free_proxy_entry(world, *existing);
+		world->chunks.erase(p_chunk_key);
+	}
+
+	const uint32_t v_count = uint32_t(p_vertices_bytes.size() / 12);
+	const uint32_t i_count = uint32_t(p_indices_bytes.size() / 4);
+	const uint32_t p_count = uint32_t(p_primitives_bytes.size() / sizeof(PackedPrimitive));
+	if (v_count < 3 || i_count < 3 || (i_count % 3) != 0 || p_count < (i_count / 3)) {
+		world->tlas_dirty = true;
+		return;
+	}
+
+	ProxyEntry entry;
+	entry.vertex_count = v_count;
+	entry.index_count = i_count;
+	entry.vertex_buffer = RD::get_singleton()->vertex_buffer_create(p_vertices_bytes.size(), Span<uint8_t>(const_cast<uint8_t *>(p_vertices_bytes.ptr()), p_vertices_bytes.size()), RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+	entry.index_buffer = RD::get_singleton()->index_buffer_create(i_count, RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(const_cast<uint8_t *>(p_indices_bytes.ptr()), p_indices_bytes.size()), false, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+	entry.mat_alloc = _alloc_primitives(world, p_count, reinterpret_cast<const PackedPrimitive *>(p_primitives_bytes.ptr()));
+
+	RD::AccelerationStructureGeometry geom;
+	geom.type = RD::AccelerationStructureGeometry::TYPE_TRIANGLES;
+	geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
+	geom.geometry.triangles.vertex_buffer = entry.vertex_buffer;
+	geom.geometry.triangles.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
+	geom.geometry.triangles.vertex_stride = 12;
+	geom.geometry.triangles.vertex_count = v_count;
+	geom.geometry.triangles.index_buffer = entry.index_buffer;
+	geom.geometry.triangles.index_count = i_count;
+	entry.blas = RD::get_singleton()->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	entry.dirty_blas = true;
+
+	if (entry.blas.is_null()) {
+		_free_proxy_entry(world, entry);
+		return;
+	}
+
+	world->chunks.insert(p_chunk_key, entry);
+	world->tlas_dirty = true;
+}
+
+void VoxelRTGI::world_remove_chunk_proxy(RID p_world, uint64_t p_chunk_key) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+	ProxyEntry *existing = world->chunks.getptr(p_chunk_key);
+	if (existing != nullptr) {
+		_free_proxy_entry(world, *existing);
+		world->chunks.erase(p_chunk_key);
+		world->tlas_dirty = true;
+	}
+}
+
+void VoxelRTGI::world_register_shared_asset(RID p_world, uint64_t p_asset_key, const PackedByteArray &p_vertices_bytes, const PackedByteArray &p_indices_bytes, const PackedByteArray &p_primitives_bytes) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+	_ensure_world_gpu_resources(world);
+	if (!world->gpu_allocated) {
+		return;
+	}
+
+	ProxyEntry *existing = world->shared_assets.getptr(p_asset_key);
+	if (existing != nullptr) {
+		_free_proxy_entry(world, *existing);
+		world->shared_assets.erase(p_asset_key);
+	}
+
+	const uint32_t v_count = uint32_t(p_vertices_bytes.size() / 12);
+	const uint32_t i_count = uint32_t(p_indices_bytes.size() / 4);
+	const uint32_t p_count = uint32_t(p_primitives_bytes.size() / sizeof(PackedPrimitive));
+	if (v_count < 3 || i_count < 3 || (i_count % 3) != 0 || p_count < (i_count / 3)) {
+		return;
+	}
+
+	ProxyEntry entry;
+	entry.vertex_count = v_count;
+	entry.index_count = i_count;
+	entry.vertex_buffer = RD::get_singleton()->vertex_buffer_create(p_vertices_bytes.size(), Span<uint8_t>(const_cast<uint8_t *>(p_vertices_bytes.ptr()), p_vertices_bytes.size()), RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+	entry.index_buffer = RD::get_singleton()->index_buffer_create(i_count, RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(const_cast<uint8_t *>(p_indices_bytes.ptr()), p_indices_bytes.size()), false, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+	entry.mat_alloc = _alloc_primitives(world, p_count, reinterpret_cast<const PackedPrimitive *>(p_primitives_bytes.ptr()));
+
+	RD::AccelerationStructureGeometry geom;
+	geom.type = RD::AccelerationStructureGeometry::TYPE_TRIANGLES;
+	geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
+	geom.geometry.triangles.vertex_buffer = entry.vertex_buffer;
+	geom.geometry.triangles.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
+	geom.geometry.triangles.vertex_stride = 12;
+	geom.geometry.triangles.vertex_count = v_count;
+	geom.geometry.triangles.index_buffer = entry.index_buffer;
+	geom.geometry.triangles.index_count = i_count;
+	entry.blas = RD::get_singleton()->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	entry.dirty_blas = true;
+
+	if (entry.blas.is_null()) {
+		_free_proxy_entry(world, entry);
+		return;
+	}
+
+	world->shared_assets.insert(p_asset_key, entry);
+	world->tlas_dirty = true;
+}
+
+void VoxelRTGI::world_unregister_shared_asset(RID p_world, uint64_t p_asset_key) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+	ProxyEntry *existing = world->shared_assets.getptr(p_asset_key);
+	if (existing != nullptr) {
+		_free_proxy_entry(world, *existing);
+		world->shared_assets.erase(p_asset_key);
+		world->tlas_dirty = true;
+	}
+}
+
+void VoxelRTGI::world_update_dynamic_instances(RID p_world, const PackedByteArray &p_instance_bytes, bool p_replace_all) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+	if (!world->gpu_allocated) {
+		return;
+	}
+	// Stride = 72 bytes:
+	// uint64 instance_id (8) + uint64 asset_key (8) + float[12] basis_origin_3x4 (48) + uint32 packed_albedo (4) + uint32 flags (4)
+	// flags bit 0 = remove when !p_replace_all
+	constexpr int64_t RECORD_STRIDE = 72;
+	ERR_FAIL_COND((p_instance_bytes.size() % RECORD_STRIDE) != 0);
+
+	if (p_replace_all) {
+		world->dynamic_instances.clear();
+	}
+
+	const uint8_t *ptr = p_instance_bytes.ptr();
+	const int64_t count = p_instance_bytes.size() / RECORD_STRIDE;
+	for (int64_t i = 0; i < count; i++) {
+		const uint8_t *rec = ptr + i * RECORD_STRIDE;
+		uint64_t inst_id = 0;
+		uint64_t asset_key = 0;
+		float m[12] = {};
+		uint32_t packed_albedo = 0;
+		uint32_t flags = 0;
+		memcpy(&inst_id, rec + 0, 8);
+		memcpy(&asset_key, rec + 8, 8);
+		memcpy(m, rec + 16, 48);
+		memcpy(&packed_albedo, rec + 64, 4);
+		memcpy(&flags, rec + 68, 4);
+
+		if ((flags & 1u) != 0u && !p_replace_all) {
+			world->dynamic_instances.erase(inst_id);
+			continue;
+		}
+
+		DynamicInstanceRecord d;
+		d.instance_id = inst_id;
+		d.asset_key = asset_key;
+		d.transform_m.basis.rows[0] = Vector3(m[0], m[1], m[2]);
+		d.transform_m.origin.x = m[3];
+		d.transform_m.basis.rows[1] = Vector3(m[4], m[5], m[6]);
+		d.transform_m.origin.y = m[7];
+		d.transform_m.basis.rows[2] = Vector3(m[8], m[9], m[10]);
+		d.transform_m.origin.z = m[11];
+		d.packed_albedo_flags = packed_albedo;
+		d.flags = flags;
+		world->dynamic_instances.insert(inst_id, d);
+	}
+	world->tlas_dirty = true;
+}
+
+void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Vector3i &p_box_min, const Vector3i &p_box_size, const PackedByteArray &p_masks_u16_bytes, const PackedByteArray &p_split_keys_bytes, bool p_clear_box_only) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+	_ensure_world_gpu_resources(world);
+	if (!world->gpu_allocated || p_level > 1u) {
+		return;
+	}
+	if (p_box_size.x <= 0 || p_box_size.y <= 0 || p_box_size.z <= 0) {
+		return;
+	}
+
+	const uint64_t expected_count = uint64_t(p_box_size.x) * uint64_t(p_box_size.y) * uint64_t(p_box_size.z);
+	if (!p_clear_box_only && uint64_t(p_masks_u16_bytes.size()) < expected_count * sizeof(uint16_t)) {
+		ERR_FAIL_MSG("VoxelRTGI: world_upload_voxel_masks buffer smaller than box_size.");
+	}
+
+	const Vector3i dims = p_level == 0u ? world->config.l0_dims : world->config.l1_dims;
+	uint16_t *dst_masks = reinterpret_cast<uint16_t *>(world->cpu_edge_masks_bytes[p_level].ptrw());
+	const uint16_t *src_masks = p_clear_box_only ? nullptr : reinterpret_cast<const uint16_t *>(p_masks_u16_bytes.ptr());
+	const uint32_t split_cap = MAX(256u, world->config.split_pool_capacity);
+
+	uint64_t src_idx = 0;
+	for (int32_t dz = 0; dz < p_box_size.z; dz++) {
+		for (int32_t dy = 0; dy < p_box_size.y; dy++) {
+			for (int32_t dx = 0; dx < p_box_size.x; dx++, src_idx++) {
+				const Vector3i wc(p_box_min.x + dx, p_box_min.y + dy, p_box_min.z + dz);
+				const Vector3i tc = _vgi_world_to_texel(wc, dims);
+				const uint64_t flat = _vgi_cell_flat_index(tc, dims);
+				const uint16_t new_mask = p_clear_box_only ? 0u : src_masks[src_idx];
+				dst_masks[flat] = new_mask;
+
+				const uint32_t key = _vgi_pack_split_key(wc, p_level);
+				const bool needs_split = !p_clear_box_only && ((new_mask & VGI_CELL_VALID_BIT) != 0u) && ((new_mask & VGI_CELL_SOLID_BIT) == 0u) && ((new_mask & VGI_SPLIT_MASK_BITS) != 0u);
+				uint32_t *existing_slot = world->split_key_to_slot.getptr(key);
+				if (needs_split) {
+					if (existing_slot == nullptr) {
+						uint32_t slot = UINT32_MAX;
+						if (!world->split_free_slots.is_empty()) {
+							slot = world->split_free_slots[world->split_free_slots.size() - 1];
+							world->split_free_slots.resize(world->split_free_slots.size() - 1);
+						} else if (world->split_next_slot < split_cap) {
+							slot = world->split_next_slot++;
+						}
+						if (slot < split_cap) {
+							world->split_key_to_slot.insert(key, slot);
+							world->split_tables_dirty = true;
+						}
+					}
+				} else if (existing_slot != nullptr) {
+					world->split_free_slots.push_back(*existing_slot);
+					world->split_key_to_slot.erase(key);
+					world->split_tables_dirty = true;
+				}
+			}
+		}
+	}
+
+	// Optional explicit split keys list (if caller provides extra keys).
+	if (!p_split_keys_bytes.is_empty() && (p_split_keys_bytes.size() % 4) == 0) {
+		const uint32_t *keys = reinterpret_cast<const uint32_t *>(p_split_keys_bytes.ptr());
+		const uint32_t kcount = uint32_t(p_split_keys_bytes.size() / 4);
+		for (uint32_t k = 0; k < kcount; k++) {
+			if (!world->split_key_to_slot.has(keys[k])) {
+				uint32_t slot = UINT32_MAX;
+				if (!world->split_free_slots.is_empty()) {
+					slot = world->split_free_slots[world->split_free_slots.size() - 1];
+					world->split_free_slots.resize(world->split_free_slots.size() - 1);
+				} else if (world->split_next_slot < split_cap) {
+					slot = world->split_next_slot++;
+				}
+				if (slot < split_cap) {
+					world->split_key_to_slot.insert(keys[k], slot);
+					world->split_tables_dirty = true;
+				}
+			}
+		}
+	}
+
+	world->edge_mask_dirty[p_level] = true;
+	world->active_lists_dirty = true;
+}
+
+void VoxelRTGI::world_push_invalidation_boxes(RID p_world, uint32_t p_level, const PackedByteArray &p_boxes_i32_bytes, bool p_mark_skyvis_dirty) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+	if (!world->gpu_allocated || p_level > 1u || p_boxes_i32_bytes.is_empty()) {
+		return;
+	}
+	// Each box = 6 int32: min_x, min_y, min_z, max_x_excl, max_y_excl, max_z_excl (in world cell coords).
+	constexpr int64_t BOX_STRIDE = 24;
+	ERR_FAIL_COND((p_boxes_i32_bytes.size() % BOX_STRIDE) != 0);
+
+	const Vector3i dims = p_level == 0u ? world->config.l0_dims : world->config.l1_dims;
+	const Vector3i anchor_cell = p_level == 0u
+			? _vgi_anchor_cell(world->frame_params.anchor_l0_m, world->config.l0_cell_size_m)
+			: _vgi_anchor_cell(world->frame_params.anchor_l1_m, world->config.l1_cell_size_m);
+	uint16_t *masks = reinterpret_cast<uint16_t *>(world->cpu_edge_masks_bytes[p_level].ptrw());
+	const int32_t *boxes = reinterpret_cast<const int32_t *>(p_boxes_i32_bytes.ptr());
+	const int64_t box_count = p_boxes_i32_bytes.size() / BOX_STRIDE;
+
+	for (int64_t b = 0; b < box_count; b++) {
+		const int32_t *bx = boxes + b * 6;
+		const int32_t x0 = MAX(bx[0], anchor_cell.x);
+		const int32_t y0 = MAX(bx[1], anchor_cell.y);
+		const int32_t z0 = MAX(bx[2], anchor_cell.z);
+		const int32_t x1 = MIN(bx[3], anchor_cell.x + dims.x);
+		const int32_t y1 = MIN(bx[4], anchor_cell.y + dims.y);
+		const int32_t z1 = MIN(bx[5], anchor_cell.z + dims.z);
+		for (int32_t z = z0; z < z1; z++) {
+			for (int32_t y = y0; y < y1; y++) {
+				for (int32_t x = x0; x < x1; x++) {
+					const Vector3i wc(x, y, z);
+					const Vector3i lc = wc - anchor_cell;
+					const Vector3i tc = _vgi_world_to_texel(wc, dims);
+					const uint64_t flat = _vgi_cell_flat_index(tc, dims);
+					const uint16_t m = masks[flat];
+					if ((m & VGI_CELL_VALID_BIT) == 0u || (m & VGI_CELL_SOLID_BIT) != 0u) {
+						continue;
+					}
+					// Boost fast_ticks to 7 for rapid EMA convergence (clear invalid flag so previous sky/sh blends smoothly).
+					masks[flat] = (m & ~VGI_FAST_TICKS_MASK) | (7u << VGI_FAST_TICKS_SHIFT);
+					world->invalidation_count++;
+
+					if (p_mark_skyvis_dirty) {
+						const uint32_t p0 = _vgi_pack_logical_work_item(lc, p_level, 0u);
+						world->skyvis_pending_items.push_back(uint64_t(p0) | (uint64_t(UINT32_MAX) << 32));
+						if ((m & VGI_SPLIT_MASK_BITS) != 0u) {
+							const uint32_t *slot_ptr = world->split_key_to_slot.getptr(_vgi_pack_split_key(wc, p_level));
+							if (slot_ptr != nullptr) {
+								const uint32_t p1 = _vgi_pack_logical_work_item(lc, p_level, 1u);
+								world->skyvis_pending_items.push_back(uint64_t(p1) | (uint64_t(*slot_ptr) << 32));
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	world->skyvis_pending_count = world->skyvis_pending_items.size();
+	world->edge_mask_dirty[p_level] = true;
+}
+
+void VoxelRTGI::world_update_local_lights(RID p_world, const PackedByteArray &p_lights_bytes) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+	// Record layout matching C# LightRecord (64 bytes):
+	// uint64 light_rid_id (0), float pos[3] (8), float radius (20), float color[3] (24), float attenuation (36),
+	// float dir[3] (40), float cos_outer (52), float cone_scale (56), float core_radius_m (60), uint32 flags (64), uint32 pad (68) => 72 bytes.
+	constexpr int64_t LIGHT_RECORD_STRIDE = 72;
+	ERR_FAIL_COND((p_lights_bytes.size() % LIGHT_RECORD_STRIDE) != 0);
+
+	const int64_t count = p_lights_bytes.size() / LIGHT_RECORD_STRIDE;
+	world->cpu_lights.resize(uint32_t(count));
+	const uint8_t *ptr = p_lights_bytes.ptr();
+	for (int64_t i = 0; i < count; i++) {
+		const uint8_t *r = ptr + i * LIGHT_RECORD_STRIDE;
+		LightRecord rec;
+		memcpy(&rec.light_rid_id, r + 0, 8);
+		memcpy(&rec.position_m.x, r + 8, 4);
+		memcpy(&rec.position_m.y, r + 12, 4);
+		memcpy(&rec.position_m.z, r + 16, 4);
+		memcpy(&rec.radius_m, r + 20, 4);
+		memcpy(&rec.color.x, r + 24, 4);
+		memcpy(&rec.color.y, r + 28, 4);
+		memcpy(&rec.color.z, r + 32, 4);
+		memcpy(&rec.attenuation, r + 36, 4);
+		memcpy(&rec.direction.x, r + 40, 4);
+		memcpy(&rec.direction.y, r + 44, 4);
+		memcpy(&rec.direction.z, r + 48, 4);
+		memcpy(&rec.cos_outer, r + 52, 4);
+		memcpy(&rec.cone_scale, r + 56, 4);
+		memcpy(&rec.emissive_core_radius_m, r + 60, 4);
+		memcpy(&rec.flags, r + 64, 4);
+		world->cpu_lights[uint32_t(i)] = rec;
+	}
+	world->light_grid_dirty = true;
+}
+
+void VoxelRTGI::world_set_emissive_palette(RID p_world, const PackedByteArray &p_rgba_f32_bytes) {
+	WorldState *world = world_owner.get_or_null(p_world);
+	ERR_FAIL_NULL(world);
+	ERR_FAIL_COND((p_rgba_f32_bytes.size() % 16) != 0 || p_rgba_f32_bytes.size() > 64 * 16);
+
+	world->emissive_palette_data.resize(64 * 4);
+	memset(world->emissive_palette_data.ptr(), 0, world->emissive_palette_data.size() * sizeof(float));
+	if (!p_rgba_f32_bytes.is_empty()) {
+		memcpy(world->emissive_palette_data.ptr(), p_rgba_f32_bytes.ptr(), p_rgba_f32_bytes.size());
+	}
+	if (world->gpu_allocated && world->emissive_palette_buffer.is_valid()) {
+		RD::get_singleton()->buffer_update(world->emissive_palette_buffer, 0, world->emissive_palette_data.size() * sizeof(float), world->emissive_palette_data.ptr());
+	}
+}
+
+bool VoxelRTGI::is_active_for_viewport(RID p_viewport) const {
+	if (!rt_supported.load(std::memory_order_acquire)) {
+		return false;
+	}
+	const RID *w_rid = viewport_to_world.getptr(p_viewport);
+	if (w_rid == nullptr) {
+		return false;
+	}
+	const WorldState *world = world_owner.get_or_null(*w_rid);
+	if (world == nullptr) {
+		return false;
+	}
+	return world->config.enabled && world->config.tier != TIER_OFF && !world->force_no_rt_fallback && world->gpu_allocated;
+}
+
+bool VoxelRTGI::is_local_light_vis_enabled_for_viewport(RID p_viewport) const {
+	if (!is_active_for_viewport(p_viewport)) {
+		return false;
+	}
+	const WorldState *world = world_owner.get_or_null(*viewport_to_world.getptr(p_viewport));
+	return world != nullptr && world->config.local_light_shadow_enabled && world->tlas_valid && !world->cpu_lights.is_empty();
+}
+
+uint32_t VoxelRTGI::get_water_prepass_layer_mask_for_viewport(RID p_viewport) const {
+	if (!is_active_for_viewport(p_viewport)) {
+		return 0u;
+	}
+	const WorldState *world = world_owner.get_or_null(*viewport_to_world.getptr(p_viewport));
+	if (world == nullptr || !world->config.water_reflection_enabled) {
+		return 0u;
+	}
+	return world->config.water_prepass_layer_mask;
+}
+
+RID VoxelRTGI::viewport_get_local_light_vis_buffer(const Ref<RenderSceneBuffersRD> &p_rb) const {
+	if (p_rb.is_null() || !p_rb->has_custom_data(RB_SCOPE_VOXEL_RT_GI)) {
+		return RID();
+	}
+	Ref<RenderBuffersVoxelRTGI> rb_vgi = p_rb->get_custom_data(RB_SCOPE_VOXEL_RT_GI);
+	return rb_vgi.is_valid() ? rb_vgi->local_light_vis : RID();
+}
+
+RID VoxelRTGI::viewport_get_view_light_map_buffer(RID p_viewport) const {
+	const RID *w_rid = viewport_to_world.getptr(p_viewport);
+	if (w_rid == nullptr) {
+		return default_storage_buffer;
+	}
+	const WorldState *world = world_owner.get_or_null(*w_rid);
+	if (world != nullptr && world->view_light_map_buffer.is_valid()) {
+		return world->view_light_map_buffer;
+	}
+	return default_storage_buffer;
+}
+
+RID VoxelRTGI::viewport_get_water_prepass_fb(const Ref<RenderSceneBuffersRD> &p_rb) {
+	if (p_rb.is_null() || !p_rb->has_custom_data(RB_SCOPE_VOXEL_RT_GI)) {
+		return RID();
+	}
+	Ref<RenderBuffersVoxelRTGI> rb_vgi = p_rb->get_custom_data(RB_SCOPE_VOXEL_RT_GI);
+	return rb_vgi.is_valid() ? rb_vgi->water_fb : RID();
+}
+
+RID VoxelRTGI::viewport_get_water_reflection_rd_rid(RID p_viewport) const {
+	MutexLock lock(viewport_rd_mutex);
+	const RID *r = viewport_to_water_refl_rd.getptr(p_viewport);
+	return r != nullptr ? *r : RID();
+}
+
+RID VoxelRTGI::viewport_get_debug_rd_rid(RID p_viewport) const {
+	MutexLock lock(viewport_rd_mutex);
+	const RID *r = viewport_to_debug_rd.getptr(p_viewport);
+	return r != nullptr ? *r : RID();
+}
+
+void VoxelRTGI::viewport_release_render_buffers(RID p_viewport, const Ref<RenderSceneBuffersRD> &p_rb) {
+	if (p_viewport.is_valid()) {
+		MutexLock lock(viewport_rd_mutex);
+		viewport_to_water_refl_rd.erase(p_viewport);
+		viewport_to_debug_rd.erase(p_viewport);
+	}
+	if (p_rb.is_valid()) {
+		if (p_rb->has_custom_data(RB_SCOPE_VOXEL_RT_GI)) {
+			Ref<RenderBuffersVoxelRTGI> rb_vgi = p_rb->get_custom_data(RB_SCOPE_VOXEL_RT_GI);
+			if (rb_vgi.is_valid()) {
+				rb_vgi->release_textures();
+			}
+			p_rb->set_custom_data(RB_SCOPE_VOXEL_RT_GI, Ref<RenderBufferCustomDataRD>());
+			p_rb->clear_context(RB_SCOPE_VOXEL_RT_GI);
+			p_rb->clear_context(RB_SCOPE_VOXEL_RT_GI_FG);
+		} else {
+			p_rb->clear_context(RB_SCOPE_VOXEL_RT_GI_FG);
+		}
+		if (!p_rb->has_custom_data(RB_SCOPE_GI) && p_rb->has_texture(RB_SCOPE_GI, RB_TEX_AMBIENT)) {
+			p_rb->clear_context(RB_SCOPE_GI);
+		}
+	}
+}
+
+void VoxelRTGI::process_pre_opaque(const RenderDataRD *p_render_data, const Ref<RenderSceneBuffersRD> &p_rb, RID p_normal_roughness, LightStorage *p_light_storage, uint32_t p_omni_count, uint32_t p_spot_count, uint32_t p_cluster_shift, uint32_t p_cluster_width, uint32_t p_cluster_type_size, uint32_t p_max_cluster_div32) {
+	ERR_FAIL_NULL(p_render_data);
+	ERR_FAIL_NULL(p_render_data->scene_data);
+	if (p_rb.is_null() || !is_active_for_viewport(p_render_data->viewport)) {
+		return;
+	}
+
+	WorldState *world = world_owner.get_or_null(*viewport_to_world.getptr(p_render_data->viewport));
+	if (world == nullptr || !world->gpu_allocated) {
+		return;
+	}
+
+	_rebuild_acceleration_structures(world);
+	_rebuild_light_grid(world);
+	_rebuild_active_and_skyvis_lists(world);
+
+	const Size2i screen_size = p_rb->get_internal_size();
+	const Size2i half_size(MAX(1, screen_size.x >> 1), MAX(1, screen_size.y >> 1));
+
+	// Ensure half-res RB_TEX_AMBIENT exists in RB_SCOPE_GI so Forward+ Set 1 binding 28 samples it.
+	if (!p_rb->has_texture(RB_SCOPE_GI, RB_TEX_AMBIENT) ||
+			p_rb->get_texture_format(RB_SCOPE_GI, RB_TEX_AMBIENT).width != uint32_t(half_size.x) ||
+			p_rb->get_texture_format(RB_SCOPE_GI, RB_TEX_AMBIENT).height != uint32_t(half_size.y)) {
+		p_rb->clear_context(RB_SCOPE_GI);
+		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		RID amb = p_rb->create_texture(RB_SCOPE_GI, RB_TEX_AMBIENT, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half_size);
+		RID refl = p_rb->create_texture(RB_SCOPE_GI, RB_TEX_REFLECTION, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half_size);
+		RD::get_singleton()->texture_clear(amb, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		RD::get_singleton()->texture_clear(refl, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	}
+	RID ambient_out = p_rb->get_texture(RB_SCOPE_GI, RB_TEX_AMBIENT);
+
+	Ref<RenderBuffersVoxelRTGI> rb_vgi;
+	if (p_rb->has_custom_data(RB_SCOPE_VOXEL_RT_GI)) {
+		rb_vgi = p_rb->get_custom_data(RB_SCOPE_VOXEL_RT_GI);
+	} else {
+		rb_vgi.instantiate();
+		p_rb->set_custom_data(RB_SCOPE_VOXEL_RT_GI, rb_vgi);
+	}
+
+	const bool need_local_vis = world->config.local_light_shadow_enabled && world->tlas_valid && !world->cpu_lights.is_empty();
+	const bool need_water = world->config.water_reflection_enabled && world->config.water_prepass_layer_mask != 0u;
+	const bool need_debug = (world->debug_mode == DEBUG_HIT_NORMAL || world->debug_mode == DEBUG_HIT_ALBEDO);
+	const bool need_final_gather = (world->config.tier >= TIER_HIGH) && world->tlas_valid && (world->debug_mode == DEBUG_NONE);
+	const uint32_t sp_tile_size = (world->config.tier >= TIER_ULTRA) ? 6u : 8u;
+	rb_vgi->ensure_allocated(p_rb.ptr(), need_local_vis, need_water, need_debug, need_final_gather, sp_tile_size);
+
+	{
+		MutexLock lock(viewport_rd_mutex);
+		if (need_water && rb_vgi->water_refl.is_valid()) {
+			viewport_to_water_refl_rd.insert(p_render_data->viewport, rb_vgi->water_refl);
+		} else {
+			viewport_to_water_refl_rd.erase(p_render_data->viewport);
+		}
+		if (need_debug && rb_vgi->debug_tex.is_valid()) {
+			viewport_to_debug_rd.insert(p_render_data->viewport, rb_vgi->debug_tex);
+		} else {
+			viewport_to_debug_rd.erase(p_render_data->viewport);
+		}
+	}
+
+	// Build view_light_map_buffer mapping Forward+ cluster indices -> (gi_idx << 8) | shadow_slot.
+	{
+		const uint32_t total_entries = p_omni_count + p_spot_count;
+		const uint32_t needed_u32 = 4u + MAX(total_entries, 1u);
+		_vgi_ensure_storage_buffer<uint32_t>(world->view_light_map_buffer, world->view_light_map_capacity, needed_u32);
+		LocalVector<uint32_t> map_data;
+		map_data.resize(needed_u32);
+		map_data[0] = p_omni_count;
+		map_data[1] = p_spot_count;
+		map_data[2] = 0u;
+		map_data[3] = 0u;
+
+		for (uint32_t i = 0; i < p_omni_count; i++) {
+			uint32_t packed = 0xFFFFFFFFu;
+			if (p_light_storage != nullptr) {
+				const RID base_rid = p_light_storage->get_sorted_omni_light_base_rid(i);
+				const uint32_t *gi_ptr = base_rid.is_valid() ? world->light_rid_to_index.getptr(base_rid.get_id()) : nullptr;
+				if (gi_ptr != nullptr && *gi_ptr < world->cpu_lights.size()) {
+					const LightRecord &rec = world->cpu_lights[*gi_ptr];
+					const uint32_t slot = (world->config.local_light_shadow_enabled && (rec.flags & 2u) != 0u && *gi_ptr < world->config.max_shadowed_lights && *gi_ptr < VGI_MAX_SHADOWED_LIGHTS)
+							? *gi_ptr
+							: 0xFFu;
+					packed = (*gi_ptr << 8u) | (slot & 0xFFu);
+				}
+			}
+			map_data[4u + i] = packed;
+		}
+		for (uint32_t i = 0; i < p_spot_count; i++) {
+			uint32_t packed = 0xFFFFFFFFu;
+			if (p_light_storage != nullptr) {
+				const RID base_rid = p_light_storage->get_sorted_spot_light_base_rid(i);
+				const uint32_t *gi_ptr = base_rid.is_valid() ? world->light_rid_to_index.getptr(base_rid.get_id()) : nullptr;
+				if (gi_ptr != nullptr && *gi_ptr < world->cpu_lights.size()) {
+					const LightRecord &rec = world->cpu_lights[*gi_ptr];
+					const uint32_t slot = (world->config.local_light_shadow_enabled && (rec.flags & 2u) != 0u && *gi_ptr < world->config.max_shadowed_lights && *gi_ptr < VGI_MAX_SHADOWED_LIGHTS)
+							? *gi_ptr
+							: 0xFFu;
+					packed = (*gi_ptr << 8u) | (slot & 0xFFu);
+				}
+			}
+			map_data[4u + p_omni_count + i] = packed;
+		}
+		RD::get_singleton()->buffer_update(world->view_light_map_buffer, 0, needed_u32 * uint32_t(sizeof(uint32_t)), map_data.ptr());
+	}
+
+	// Update per-frame UBO matching GLSL FVoxelRtGiFrameParams.
+	world->frame_counter++;
+	const uint32_t skyvis_dispatch = world->frame_params.pause_freeze ? 0u : MIN(world->frame_params.skyvis_budget, world->skyvis_pending_count);
+	const uint32_t inject_dispatch = (!world->frame_params.pause_freeze && world->active_cell_count > 0u) ? MIN(world->frame_params.inject_budget, world->active_cell_count) : 0u;
+
+	const Transform3D &cam_xf = p_render_data->scene_data->cam_transform;
+	Projection correction;
+	correction.set_depth_correction(p_render_data->scene_data->flip_y);
+	correction.add_jitter_offset(p_render_data->scene_data->taa_jitter);
+	Projection proj = correction * p_render_data->scene_data->cam_projection;
+
+	Vector3 sdir = world->frame_params.sun_dir.length_squared() > 1e-6f ? world->frame_params.sun_dir.normalized() : Vector3(0.0f, 1.0f, 0.0f);
+	if (need_final_gather && rb_vgi->has_history) {
+		const float max_jump_scene = 25.0f / MAX(world->config.world_to_meters, 1e-4f);
+		if (rb_vgi->last_fg_tier != world->config.tier ||
+				rb_vgi->last_fg_debug_mode != world->debug_mode ||
+				rb_vgi->prev_cam_xf.origin.distance_squared_to(cam_xf.origin) > (max_jump_scene * max_jump_scene) ||
+				rb_vgi->prev_cam_xf.basis.get_column(2).dot(cam_xf.basis.get_column(2)) < 0.5f ||
+				rb_vgi->prev_sun_scale < 0.0f ||
+				rb_vgi->prev_sun_dir.dot(sdir) < 0.995f ||
+				Math::abs(rb_vgi->prev_sun_scale - world->frame_params.sun_irradiance_scale) > MAX(0.15f, world->frame_params.sun_irradiance_scale * 0.25f)) {
+			rb_vgi->has_history = false;
+		}
+	}
+	if (!need_final_gather) {
+		rb_vgi->has_history = false;
+	}
+
+	{
+		FrameParamsUBO ubo = {};
+		const FrameParams &fp = world->frame_params;
+		const Config &cfg = world->config;
+
+		ubo.anchor_l0_m[0] = fp.anchor_l0_m.x;
+		ubo.anchor_l0_m[1] = fp.anchor_l0_m.y;
+		ubo.anchor_l0_m[2] = fp.anchor_l0_m.z;
+		ubo.cell_size_l0_m = cfg.l0_cell_size_m;
+
+		ubo.dims_l0[0] = cfg.l0_dims.x;
+		ubo.dims_l0[1] = cfg.l0_dims.y;
+		ubo.dims_l0[2] = cfg.l0_dims.z;
+		ubo.active_count = world->active_cell_count;
+
+		ubo.anchor_l1_m[0] = fp.anchor_l1_m.x;
+		ubo.anchor_l1_m[1] = fp.anchor_l1_m.y;
+		ubo.anchor_l1_m[2] = fp.anchor_l1_m.z;
+		ubo.cell_size_l1_m = cfg.l1_cell_size_m;
+
+		ubo.dims_l1[0] = cfg.l1_dims.x;
+		ubo.dims_l1[1] = cfg.l1_dims.y;
+		ubo.dims_l1[2] = cfg.l1_dims.z;
+		ubo.split_pool_capacity = cfg.split_pool_capacity;
+
+		ubo.sun_dir[0] = sdir.x;
+		ubo.sun_dir[1] = sdir.y;
+		ubo.sun_dir[2] = sdir.z;
+		ubo.sun_irradiance_scale = fp.sun_irradiance_scale;
+
+		ubo.sun_color[0] = fp.sun_color.r;
+		ubo.sun_color[1] = fp.sun_color.g;
+		ubo.sun_color[2] = fp.sun_color.b;
+		ubo.frame_counter = world->frame_counter;
+
+		ubo.sky_zenith_color[0] = fp.sky_zenith_color.r;
+		ubo.sky_zenith_color[1] = fp.sky_zenith_color.g;
+		ubo.sky_zenith_color[2] = fp.sky_zenith_color.b;
+		ubo.indirect_saturation_limit = cfg.indirect_saturation_limit;
+
+		ubo.sky_horizon_color[0] = fp.sky_horizon_color.r;
+		ubo.sky_horizon_color[1] = fp.sky_horizon_color.g;
+		ubo.sky_horizon_color[2] = fp.sky_horizon_color.b;
+		ubo.min_indoor_ambient = cfg.min_indoor_ambient;
+
+		ubo.fixed_debug_color[0] = world->fixed_debug_color.r;
+		ubo.fixed_debug_color[1] = world->fixed_debug_color.g;
+		ubo.fixed_debug_color[2] = world->fixed_debug_color.b;
+		ubo.debug_mode = world->debug_mode;
+
+		ubo.camera_world_pos_and_flags[0] = cam_xf.origin.x;
+		ubo.camera_world_pos_and_flags[1] = cam_xf.origin.y;
+		ubo.camera_world_pos_and_flags[2] = cam_xf.origin.z;
+		uint32_t cam_flags = 0u;
+		if (world->tlas_valid) {
+			cam_flags |= (1u << 3u);
+		}
+		if (rb_vgi->has_history) {
+			cam_flags |= (1u << 4u);
+		}
+		if (need_final_gather) {
+			cam_flags |= (1u << 5u);
+		}
+		if (cfg.tier >= TIER_ULTRA) {
+			cam_flags |= (1u << 6u);
+		}
+		memcpy(&ubo.camera_world_pos_and_flags[3], &cam_flags, 4);
+
+		_store_transform_mat4(cam_xf, ubo.view_to_world);
+		_store_projection_mat4(proj.inverse(), ubo.inv_projection);
+		_store_transform_mat4(cam_xf.affine_inverse(), ubo.world_to_view);
+		_store_projection_mat4(proj, ubo.projection);
+
+		const Transform3D &prev_xf = rb_vgi->has_history ? rb_vgi->prev_cam_xf : cam_xf;
+		const Projection &prev_proj_ref = rb_vgi->has_history ? rb_vgi->prev_proj : proj;
+		_store_transform_mat4(prev_xf.affine_inverse(), ubo.prev_world_to_view);
+		_store_projection_mat4(prev_proj_ref, ubo.prev_projection);
+
+		ubo.screen_size[0] = screen_size.x;
+		ubo.screen_size[1] = screen_size.y;
+		ubo.half_size[0] = half_size.x;
+		ubo.half_size[1] = half_size.y;
+
+		ubo.light_count = world->cpu_lights.size();
+		ubo.max_shadowed_lights = cfg.max_shadowed_lights;
+		ubo.staging_capacity = cfg.staging_capacity;
+		ubo.invalidation_count = world->invalidation_count;
+
+		ubo.light_grid_origin_m[0] = world->light_grid_origin_m.x;
+		ubo.light_grid_origin_m[1] = world->light_grid_origin_m.y;
+		ubo.light_grid_origin_m[2] = world->light_grid_origin_m.z;
+		ubo.light_grid_cell_size_m = world->light_grid_cell_size_m;
+
+		ubo.light_grid_dims[0] = world->light_grid_dims.x;
+		ubo.light_grid_dims[1] = world->light_grid_dims.y;
+		ubo.light_grid_dims[2] = world->light_grid_dims.z;
+		ubo.inject_start_index = world->inject_cursor;
+
+		ubo.inject_count = inject_dispatch;
+		ubo.skyvis_count = skyvis_dispatch;
+		ubo.cluster_shift = p_cluster_shift;
+		ubo.cluster_width = p_cluster_width;
+
+		ubo.cluster_type_size = p_cluster_type_size;
+		ubo.max_cluster_element_div32 = p_max_cluster_div32;
+		ubo.z_near = p_render_data->scene_data->z_near;
+		ubo.z_far = p_render_data->scene_data->z_far;
+
+		const float ema = CLAMP(fp.sun_bounce_ema, 0.02f, 1.0f);
+		memcpy(&ubo.sun_bounce_ema_bits, &ema, 4);
+		ubo.local_light_shadow_mask_bits = 0xFFFFFFFFu;
+		ubo.water_reflection_intensity = cfg.water_reflection_intensity;
+		ubo.world_to_meters = cfg.world_to_meters;
+
+		RD::get_singleton()->buffer_update(world->frame_params_ubo, 0, sizeof(FrameParamsUBO), &ubo);
+	}
+
+	_dispatch_skyvis_and_inject(world);
+
+	RD *rd = RD::get_singleton();
+	RID depth_tex = p_rb->get_depth_texture();
+	if (depth_tex.is_null() || p_normal_roughness.is_null()) {
+		return;
+	}
+
+	// Pass 1: Resolve half-res indirect irradiance -> RB_TEX_AMBIENT.
+	if (need_final_gather && rb_vgi->gi_raw.is_valid() && rb_vgi->probe_rad[0].is_valid()) {
+		const uint32_t cur = rb_vgi->history_ping & 1u;
+		const uint32_t prev = 1u - cur;
+		const uint32_t ts = rb_vgi->sp_tile_size;
+		const uint32_t ux = uint32_t(rb_vgi->sp_uniform_grid.x);
+		const uint32_t uy = uint32_t(rb_vgi->sp_uniform_grid.y);
+		const uint32_t adaptive_rows = rb_vgi->sp_adaptive_rows;
+		const uint32_t atlas_h = uy + adaptive_rows;
+
+		RID inst_meta_buf = world->instance_meta_buffer.is_valid() ? world->instance_meta_buffer : default_storage_buffer;
+		RID prim_buf = world->primitive_buffer.is_valid() ? world->primitive_buffer : default_storage_buffer;
+		RID light_buf = world->local_lights_buffer.is_valid() ? world->local_lights_buffer : default_storage_buffer;
+		RID light_grid_buf = world->light_grid_buffer.is_valid() ? world->light_grid_buffer : default_storage_buffer;
+
+		{
+			uint32_t zeros[4] = { 0u, 0u, 0u, 0u };
+			rd->buffer_update(rb_vgi->adaptive_counter_buf, 0, sizeof(zeros), zeros);
+		}
+
+		// Pass 1A: Place uniform screen probes (1 per tile with 8-frame jitter).
+		{
+			LocalVector<RD::Uniform> uniforms;
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, depth_tex));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_normal_roughness));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, nearest_clamp_sampler));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, rb_vgi->probe_pos));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, rb_vgi->probe_norm));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, rb_vgi->probe_screen_pos));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, rb_vgi->tile_adaptive));
+
+			uint32_t push[4] = { ts, ux, uy, 0u };
+			RID shader_rd = screen_probe_shader.version_get_shader(screen_probe_version, SP_VARIANT_PLACE_UNIFORM);
+			RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+			rd->draw_command_begin_label("VoxelRTGI.ScreenProbePlaceUniform");
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, screen_probe_pipelines[SP_VARIANT_PLACE_UNIFORM].get_rid());
+			rd->compute_list_bind_uniform_set(cl, uset, 0);
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+			rd->compute_list_dispatch_threads(cl, ux, uy, 1u);
+			rd->compute_list_end();
+			rd->draw_command_end_label();
+		}
+
+		// Pass 1B: Place adaptive screen probes at depth/normal discontinuities.
+		{
+			LocalVector<RD::Uniform> uniforms;
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, depth_tex));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_normal_roughness));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, nearest_clamp_sampler));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, rb_vgi->probe_pos));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, rb_vgi->probe_norm));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, rb_vgi->probe_screen_pos));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, rb_vgi->tile_adaptive));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, rb_vgi->adaptive_counter_buf));
+
+			uint32_t push[4] = { ts, ux, uy, adaptive_rows };
+			RID shader_rd = screen_probe_shader.version_get_shader(screen_probe_version, SP_VARIANT_PLACE_ADAPTIVE);
+			RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+			rd->draw_command_begin_label("VoxelRTGI.ScreenProbePlaceAdaptive");
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, screen_probe_pipelines[SP_VARIANT_PLACE_ADAPTIVE].get_rid());
+			rd->compute_list_bind_uniform_set(cl, uset, 0);
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+			rd->compute_list_dispatch_threads(cl, ux, uy, 1u);
+			rd->compute_list_end();
+			rd->draw_command_end_label();
+		}
+
+		// Pass 1C: Trace 8x8 = 64 world-space octahedral rays per probe against TLAS.
+		{
+			LocalVector<RD::Uniform> uniforms;
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 1, world->tlas));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, inst_meta_buf));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, prim_buf));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, world->emissive_palette_buffer));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 5, nearest_clamp_sampler));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, world->edge_mask_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, world->edge_mask_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, world->sky_vis_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, world->sky_vis_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, world->sh_r_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, world->sh_g_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, world->sh_b_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, world->sh_r_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 14, world->sh_g_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 15, world->sh_b_3d[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, world->split_lookup_buffer));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, world->split_pool_buffer));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, light_buf));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, light_grid_buf));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 20, rb_vgi->probe_pos));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 21, rb_vgi->probe_norm));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 22, rb_vgi->adaptive_counter_buf));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 23, rb_vgi->probe_rad[0]));
+
+			uint32_t push[4] = { ts, ux, uy, world->split_lookup_mask };
+			RID shader_rd = screen_probe_shader.version_get_shader(screen_probe_version, SP_VARIANT_TRACE);
+			RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+			rd->draw_command_begin_label("VoxelRTGI.ScreenProbeTrace");
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, screen_probe_pipelines[SP_VARIANT_TRACE].get_rid());
+			rd->compute_list_bind_uniform_set(cl, uset, 0);
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+			rd->compute_list_dispatch(cl, ux, atlas_h, 1u);
+			rd->compute_list_end();
+			rd->draw_command_end_label();
+		}
+
+		// Pass 1D: 3-pass probe-space hit-angle spatial filter (rad[0] -> rad[1] -> rad[0] -> rad[1]).
+		{
+			RID shader_rd = screen_probe_shader.version_get_shader(screen_probe_version, SP_VARIANT_FILTER);
+			rd->draw_command_begin_label("VoxelRTGI.ScreenProbeFilter");
+			for (uint32_t pass = 0u; pass < 3u; pass++) {
+				RID rad_in = ((pass & 1u) == 0u) ? rb_vgi->probe_rad[0] : rb_vgi->probe_rad[1];
+				RID rad_out = ((pass & 1u) == 0u) ? rb_vgi->probe_rad[1] : rb_vgi->probe_rad[0];
+
+				LocalVector<RD::Uniform> uniforms;
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, rad_in));
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, rb_vgi->probe_pos));
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, rb_vgi->probe_norm));
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, rb_vgi->probe_screen_pos));
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 5, nearest_clamp_sampler));
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, rb_vgi->adaptive_counter_buf));
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, rad_out));
+
+				uint32_t push[4] = { ts, ux, uy, pass };
+				RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+				RD::ComputeListID cl = rd->compute_list_begin();
+				rd->compute_list_bind_compute_pipeline(cl, screen_probe_pipelines[SP_VARIANT_FILTER].get_rid());
+				rd->compute_list_bind_uniform_set(cl, uset, 0);
+				rd->compute_list_set_push_constant(cl, push, sizeof(push));
+				rd->compute_list_dispatch(cl, ux, atlas_h, 1u);
+				rd->compute_list_end();
+			}
+			rd->draw_command_end_label();
+		}
+
+		// Pass 1E: Convert filtered probe radiance into 6x6 (+1px wrapped border) irradiance octahedron (rad[1] -> rad[0]).
+		{
+			LocalVector<RD::Uniform> uniforms;
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, rb_vgi->probe_rad[1]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, rb_vgi->probe_pos));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, nearest_clamp_sampler));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, rb_vgi->adaptive_counter_buf));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, rb_vgi->probe_rad[0]));
+
+			uint32_t push[4] = { ts, ux, uy, 0u };
+			RID shader_rd = screen_probe_shader.version_get_shader(screen_probe_version, SP_VARIANT_CONVERT_IRR);
+			RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+			rd->draw_command_begin_label("VoxelRTGI.ScreenProbeConvertIrr");
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, screen_probe_pipelines[SP_VARIANT_CONVERT_IRR].get_rid());
+			rd->compute_list_bind_uniform_set(cl, uset, 0);
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+			rd->compute_list_dispatch(cl, ux, atlas_h, 1u);
+			rd->compute_list_end();
+			rd->draw_command_end_label();
+		}
+
+		// Pass 1F: Half-res screen-space ShortRangeAO + bent normal.
+		{
+			LocalVector<RD::Uniform> uniforms;
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, depth_tex));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_normal_roughness));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, nearest_clamp_sampler));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, rb_vgi->gi_short_ao));
+
+			const uint32_t slices = (world->config.tier >= TIER_ULTRA) ? 3u : 2u;
+			uint32_t push[4] = { ts, ux, uy, slices };
+			RID shader_rd = screen_probe_shader.version_get_shader(screen_probe_version, SP_VARIANT_SHORT_RANGE_AO);
+			RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+			rd->draw_command_begin_label("VoxelRTGI.ShortRangeAO");
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, screen_probe_pipelines[SP_VARIANT_SHORT_RANGE_AO].get_rid());
+			rd->compute_list_bind_uniform_set(cl, uset, 0);
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+			rd->compute_list_dispatch_threads(cl, uint32_t(half_size.x), uint32_t(half_size.y), 1u);
+			rd->compute_list_end();
+			rd->draw_command_end_label();
+		}
+
+		// Pass 1G: Half-res pixel integration from surrounding probes' irradiance octahedra + ShortRangeAO -> gi_raw + gbuf[cur].
+		{
+			LocalVector<RD::Uniform> uniforms;
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, depth_tex));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_normal_roughness));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, rb_vgi->probe_rad[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, rb_vgi->probe_pos));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, rb_vgi->probe_norm));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, rb_vgi->probe_screen_pos));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, rb_vgi->tile_adaptive));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, rb_vgi->gi_short_ao));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, world->edge_mask_3d[0]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 10, nearest_clamp_sampler));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 11, linear_clamp_sampler));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 12, rb_vgi->gi_raw));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 13, rb_vgi->gi_history_gbuf[cur]));
+
+			uint32_t push[4] = { ts, ux, uy, atlas_h };
+			RID shader_rd = screen_probe_shader.version_get_shader(screen_probe_version, SP_VARIANT_INTEGRATE);
+			RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+			rd->draw_command_begin_label("VoxelRTGI.ScreenProbeIntegrate");
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, screen_probe_pipelines[SP_VARIANT_INTEGRATE].get_rid());
+			rd->compute_list_bind_uniform_set(cl, uset, 0);
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+			rd->compute_list_dispatch_threads(cl, uint32_t(half_size.x), uint32_t(half_size.y), 1u);
+			rd->compute_list_end();
+			rd->draw_command_end_label();
+		}
+
+		// Pass 1H: Plane-distance temporal reprojection & accumulation -> gi_history[cur].
+		{
+			LocalVector<RD::Uniform> uniforms;
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, depth_tex));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, rb_vgi->gi_history_gbuf[cur]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, rb_vgi->gi_raw));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, rb_vgi->gi_history[prev]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, rb_vgi->gi_history_gbuf[prev]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 6, nearest_clamp_sampler));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, rb_vgi->gi_history[cur]));
+
+			uint32_t push[4] = { rb_vgi->has_history ? 1u : 0u, 0u, 0u, 0u };
+			RID shader_rd = resolve_shader.version_get_shader(resolve_version, RESOLVE_VARIANT_TEMPORAL);
+			RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+			rd->draw_command_begin_label("VoxelRTGI.TemporalAccum");
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, resolve_pipelines[RESOLVE_VARIANT_TEMPORAL].get_rid());
+			rd->compute_list_bind_uniform_set(cl, uset, 0);
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+			rd->compute_list_dispatch_threads(cl, uint32_t(half_size.x), uint32_t(half_size.y), 1u);
+			rd->compute_list_end();
+			rd->draw_command_end_label();
+		}
+
+		// Pass 1I: Single-pass lightweight Reinhard-weighted plane-distance spatial polish -> RB_TEX_AMBIENT.
+		{
+			LocalVector<RD::Uniform> uniforms;
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, rb_vgi->gi_history[cur]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, rb_vgi->gi_history_gbuf[cur]));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, nearest_clamp_sampler));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, ambient_out));
+
+			uint32_t push[4] = { 1u, 1u, 0u, 0u };
+			RID shader_rd = resolve_shader.version_get_shader(resolve_version, RESOLVE_VARIANT_ATROUS);
+			RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+			rd->draw_command_begin_label("VoxelRTGI.SpatialPolish");
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, resolve_pipelines[RESOLVE_VARIANT_ATROUS].get_rid());
+			rd->compute_list_bind_uniform_set(cl, uset, 0);
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+			rd->compute_list_dispatch_threads(cl, uint32_t(half_size.x), uint32_t(half_size.y), 1u);
+			rd->compute_list_end();
+			rd->draw_command_end_label();
+		}
+
+		rb_vgi->prev_cam_xf = cam_xf;
+		rb_vgi->prev_proj = proj;
+		rb_vgi->prev_sun_dir = sdir;
+		rb_vgi->prev_sun_scale = world->frame_params.sun_irradiance_scale;
+		rb_vgi->last_fg_tier = world->config.tier;
+		rb_vgi->last_fg_debug_mode = world->debug_mode;
+		rb_vgi->has_history = true;
+		rb_vgi->history_ping = prev;
+	} else {
+		LocalVector<RD::Uniform> uniforms;
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, depth_tex));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_normal_roughness));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, nearest_clamp_sampler));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, world->edge_mask_3d[0]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, world->edge_mask_3d[1]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, world->sky_vis_3d[0]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, world->sky_vis_3d[1]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, world->sh_r_3d[0]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, world->sh_g_3d[0]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, world->sh_b_3d[0]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, world->sh_r_3d[1]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, world->sh_g_3d[1]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, world->sh_b_3d[1]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, world->split_lookup_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, world->split_pool_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 16, ambient_out));
+
+		uint32_t push[4] = { world->split_lookup_mask, 0u, 0u, 0u };
+		RID shader_rd = resolve_shader.version_get_shader(resolve_version, RESOLVE_VARIANT_AMBIENT);
+		RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+		rd->draw_command_begin_label("VoxelRTGI.ResolveAmbient");
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, resolve_pipelines[RESOLVE_VARIANT_AMBIENT].get_rid());
+		rd->compute_list_bind_uniform_set(cl, uset, 0);
+		rd->compute_list_set_push_constant(cl, push, sizeof(push));
+		rd->compute_list_dispatch_threads(cl, uint32_t(half_size.x), uint32_t(half_size.y), 1u);
+		rd->compute_list_end();
+		rd->draw_command_end_label();
+	}
+
+	// Pass 2: Local primary light visibility mask (R32UI) for opaque Forward+.
+	if (need_local_vis && rb_vgi->local_light_vis.is_valid() && p_render_data->cluster_buffer.is_valid()) {
+		RID inst_meta_buf = world->instance_meta_buffer.is_valid() ? world->instance_meta_buffer : default_storage_buffer;
+		RID prim_buf = world->primitive_buffer.is_valid() ? world->primitive_buffer : default_storage_buffer;
+		RID light_buf = world->local_lights_buffer.is_valid() ? world->local_lights_buffer : default_storage_buffer;
+
+		LocalVector<RD::Uniform> uniforms;
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 1, world->tlas));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, inst_meta_buf));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, prim_buf));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, world->emissive_palette_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, depth_tex));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, p_normal_roughness));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 7, nearest_clamp_sampler));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, p_render_data->cluster_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, light_buf));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, world->view_light_map_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, rb_vgi->local_light_vis));
+
+		uint32_t push[4] = { p_omni_count, p_spot_count, 0u, 0u };
+		RID shader_rd = resolve_shader.version_get_shader(resolve_version, RESOLVE_VARIANT_LOCAL_LIGHT_VIS);
+		RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+		rd->draw_command_begin_label("VoxelRTGI.LocalLightVis");
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, resolve_pipelines[RESOLVE_VARIANT_LOCAL_LIGHT_VIS].get_rid());
+		rd->compute_list_bind_uniform_set(cl, uset, 0);
+		rd->compute_list_set_push_constant(cl, push, sizeof(push));
+		rd->compute_list_dispatch_threads(cl, uint32_t(half_size.x), uint32_t(half_size.y), 1u);
+		rd->compute_list_end();
+		rd->draw_command_end_label();
+	}
+
+	// Pass 3 (Debug / Phase 0A): Primary RT hit normal or albedo view.
+	if (need_debug && rb_vgi->debug_tex.is_valid()) {
+		RID inst_meta_buf = world->instance_meta_buffer.is_valid() ? world->instance_meta_buffer : default_storage_buffer;
+		RID prim_buf = world->primitive_buffer.is_valid() ? world->primitive_buffer : default_storage_buffer;
+
+		LocalVector<RD::Uniform> uniforms;
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 1, world->tlas));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, inst_meta_buf));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, prim_buf));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, world->emissive_palette_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, rb_vgi->debug_tex));
+
+		RID shader_rd = resolve_shader.version_get_shader(resolve_version, RESOLVE_VARIANT_DEBUG_HIT);
+		RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+		rd->draw_command_begin_label("VoxelRTGI.DebugHit");
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, resolve_pipelines[RESOLVE_VARIANT_DEBUG_HIT].get_rid());
+		rd->compute_list_bind_uniform_set(cl, uset, 0);
+		rd->compute_list_dispatch_threads(cl, uint32_t(half_size.x), uint32_t(half_size.y), 1u);
+		rd->compute_list_end();
+		rd->draw_command_end_label();
+	}
+}
+
+void VoxelRTGI::process_water_reflection(const RenderDataRD *p_render_data, const Ref<RenderSceneBuffersRD> &p_rb) {
+	ERR_FAIL_NULL(p_render_data);
+	if (p_rb.is_null() || !is_active_for_viewport(p_render_data->viewport)) {
+		return;
+	}
+	if (!p_rb->has_custom_data(RB_SCOPE_VOXEL_RT_GI)) {
+		return;
+	}
+	Ref<RenderBuffersVoxelRTGI> rb_vgi = p_rb->get_custom_data(RB_SCOPE_VOXEL_RT_GI);
+	if (rb_vgi.is_null() || rb_vgi->water_depth.is_null() || rb_vgi->water_nr.is_null() || rb_vgi->water_refl.is_null()) {
+		return;
+	}
+
+	WorldState *world = world_owner.get_or_null(*viewport_to_world.getptr(p_render_data->viewport));
+	if (world == nullptr || !world->gpu_allocated || !world->config.water_reflection_enabled) {
+		return;
+	}
+
+	RID scene_color = p_rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR) ? p_rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR) : TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	RID scene_depth = p_rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH) ? p_rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH) : p_rb->get_depth_texture();
+
+	RID inst_meta_buf = world->instance_meta_buffer.is_valid() ? world->instance_meta_buffer : default_storage_buffer;
+	RID prim_buf = world->primitive_buffer.is_valid() ? world->primitive_buffer : default_storage_buffer;
+	RID light_buf = world->local_lights_buffer.is_valid() ? world->local_lights_buffer : default_storage_buffer;
+
+	LocalVector<RD::Uniform> uniforms;
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 1, world->tlas));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, inst_meta_buf));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, prim_buf));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, world->emissive_palette_buffer));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, world->edge_mask_3d[0]));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, world->edge_mask_3d[1]));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, world->sky_vis_3d[0]));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, world->sky_vis_3d[1]));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, world->sh_r_3d[0]));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, world->sh_g_3d[0]));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, world->sh_b_3d[0]));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, world->sh_r_3d[1]));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, world->sh_g_3d[1]));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 14, world->sh_b_3d[1]));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, world->split_lookup_buffer));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, world->split_pool_buffer));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, light_buf));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, rb_vgi->water_depth));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 19, rb_vgi->water_nr));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 20, scene_color));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 21, scene_depth));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 22, linear_clamp_sampler));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 23, nearest_clamp_sampler));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 24, rb_vgi->water_refl));
+
+	uint32_t push[4] = { world->split_lookup_mask, 0u, 0u, 0u };
+	RID shader_rd = water_refl_shader.version_get_shader(water_refl_version, 0);
+	RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+
+	RD *rd = RD::get_singleton();
+	rd->draw_command_begin_label("VoxelRTGI.WaterRefl");
+	RD::ComputeListID cl = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(cl, water_refl_pipeline.get_rid());
+	rd->compute_list_bind_uniform_set(cl, uset, 0);
+	rd->compute_list_set_push_constant(cl, push, sizeof(push));
+	rd->compute_list_dispatch_threads(cl, uint32_t(rb_vgi->half_size.x), uint32_t(rb_vgi->half_size.y), 1u);
+	rd->compute_list_end();
+	rd->draw_command_end_label();
+
+	{
+		MutexLock lock(viewport_rd_mutex);
+		viewport_to_water_refl_rd.insert(p_render_data->viewport, rb_vgi->water_refl);
+	}
+}

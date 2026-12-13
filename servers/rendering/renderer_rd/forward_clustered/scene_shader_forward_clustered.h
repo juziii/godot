@@ -150,6 +150,8 @@ public:
 				uint32_t multimesh_non_uniform_normal : 1;
 				uint32_t vertex_skinning : 1;
 				uint32_t vertex_skinning_8_bones : 1;
+				uint32_t voxel_rt_gi_ambient_only : 1;
+				uint32_t voxel_rt_gi_local_light_vis : 1;
 			};
 		};
 

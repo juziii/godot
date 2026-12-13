@@ -2542,6 +2542,27 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("gpu_scene_update_instances_packed", "scene", "packed_patches"), &RenderingServer::gpu_scene_update_instances_packed);
 	ClassDB::bind_method(D_METHOD("gpu_scene_free_instances", "scene", "handles"), &RenderingServer::gpu_scene_free_instances);
 
+	/* VOXEL RT GI API */
+
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_is_supported"), &RenderingServer::voxel_rt_gi_is_supported);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_create"), &RenderingServer::voxel_rt_gi_world_create);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_viewport_bind_world", "viewport", "world"), &RenderingServer::voxel_rt_gi_viewport_bind_world);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_set_config_packed", "world", "config_bytes"), &RenderingServer::voxel_rt_gi_world_set_config_packed);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_set_frame_params_packed", "world", "params_bytes"), &RenderingServer::voxel_rt_gi_world_set_frame_params_packed);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_set_debug_mode", "world", "mode", "fixed_color"), &RenderingServer::voxel_rt_gi_world_set_debug_mode);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_set_force_no_rt_fallback", "world", "force"), &RenderingServer::voxel_rt_gi_world_set_force_no_rt_fallback);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_upsert_chunk_proxy", "world", "chunk_key", "vertices_bytes", "indices_bytes", "primitives_bytes"), &RenderingServer::voxel_rt_gi_world_upsert_chunk_proxy);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_remove_chunk_proxy", "world", "chunk_key"), &RenderingServer::voxel_rt_gi_world_remove_chunk_proxy);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_register_shared_asset", "world", "asset_key", "vertices_bytes", "indices_bytes", "primitives_bytes"), &RenderingServer::voxel_rt_gi_world_register_shared_asset);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_unregister_shared_asset", "world", "asset_key"), &RenderingServer::voxel_rt_gi_world_unregister_shared_asset);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_update_dynamic_instances", "world", "instance_bytes", "replace_all"), &RenderingServer::voxel_rt_gi_world_update_dynamic_instances);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_upload_voxel_masks", "world", "level", "box_min", "box_size", "masks_u16_bytes", "split_keys_bytes", "clear_box_only"), &RenderingServer::voxel_rt_gi_world_upload_voxel_masks);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_push_invalidation_boxes", "world", "level", "boxes_i32_bytes", "mark_skyvis_dirty"), &RenderingServer::voxel_rt_gi_world_push_invalidation_boxes);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_update_local_lights", "world", "lights_bytes"), &RenderingServer::voxel_rt_gi_world_update_local_lights);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_world_set_emissive_palette", "world", "rgba_f32_bytes"), &RenderingServer::voxel_rt_gi_world_set_emissive_palette);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_viewport_get_water_reflection_rd_rid", "viewport"), &RenderingServer::voxel_rt_gi_viewport_get_water_reflection_rd_rid);
+	ClassDB::bind_method(D_METHOD("voxel_rt_gi_viewport_get_debug_rd_rid", "viewport"), &RenderingServer::voxel_rt_gi_viewport_get_debug_rd_rid);
+
 	/* Light API */
 
 	ClassDB::bind_method(D_METHOD("directional_light_create"), &RenderingServer::directional_light_create);

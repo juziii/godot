@@ -579,8 +579,8 @@ protected:
 
 	uint32_t _count_gpu_scene_bucket_draws(const LocalVector<GPUSceneCuller::CullViewResult> &p_results) const;
 	void _collect_gpu_scene_state_flags(const LocalVector<GPUSceneCuller::CullViewResult> &p_results);
-	void _append_gpu_scene_instance_data(RenderListType p_render_list, LocalVector<GPUSceneCuller::CullViewResult> &p_results, int *p_render_info, uint32_t p_base_offset, bool p_flush);
-	void _append_gpu_scene_instance_data_batch(RenderListType p_render_list, LocalVector<GPUSceneCuller::CullViewResult *> &p_result_batches, int *p_render_info, uint32_t p_base_offset, bool p_flush);
+	void _append_gpu_scene_instance_data(RenderListType p_render_list, LocalVector<GPUSceneCuller::CullViewResult> &p_results, int *p_render_info, uint32_t p_base_offset, bool p_flush, bool p_using_opaque_gi = false);
+	void _append_gpu_scene_instance_data_batch(RenderListType p_render_list, LocalVector<GPUSceneCuller::CullViewResult *> &p_result_batches, int *p_render_info, uint32_t p_base_offset, bool p_flush, bool p_using_opaque_gi = false);
 	String _resolve_gpu_scene_bucket_draw(const RendererRD::GPUSceneStorage::GPUSceneBucket &p_bucket, PassMode p_pass_mode, uint32_t p_color_pass_flags, RD::FramebufferFormatID p_fb_format, bool p_reverse_cull, bool p_use_directional_soft_shadow, bool p_use_material_feedback, const SceneShaderForwardClustered::ShaderSpecialization &p_base_spec, bool p_deferred_gbuffer, bool p_force_wireframe, RID &r_pipeline, RID &r_vertex_array, RID &r_index_array, RID &r_material_uniform_set, SceneShaderForwardClustered::ShaderData *&r_shader, SceneShaderForwardClustered::MaterialData *&r_material, SceneShaderForwardClustered::ShaderSpecialization &r_spec, RD::PolygonCullMode &r_cull_mode, bool &r_is_ubershader, bool &r_is_prelit);
 	void _render_gpu_scene_buckets(RD::DrawListID p_draw_list, RD::FramebufferFormatID p_fb_format, const RenderListParameters *p_params, const LocalVector<GPUSceneCuller::CullViewResult> &p_results, bool p_deferred_gbuffer = false);
 

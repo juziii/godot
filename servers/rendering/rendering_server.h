@@ -332,6 +332,27 @@ public:
 	virtual void gpu_scene_update_instances_packed(RID p_scene, const PackedByteArray &p_packed_patches) = 0;
 	virtual void gpu_scene_free_instances(RID p_scene, const PackedInt32Array &p_handles) = 0;
 
+	/* VOXEL RT GI API */
+
+	virtual bool voxel_rt_gi_is_supported() const = 0;
+	virtual RID voxel_rt_gi_world_create() = 0;
+	virtual void voxel_rt_gi_viewport_bind_world(RID p_viewport, RID p_world) = 0;
+	virtual void voxel_rt_gi_world_set_config_packed(RID p_world, const PackedByteArray &p_config_bytes) = 0;
+	virtual void voxel_rt_gi_world_set_frame_params_packed(RID p_world, const PackedByteArray &p_params_bytes) = 0;
+	virtual void voxel_rt_gi_world_set_debug_mode(RID p_world, int p_mode, const Color &p_fixed_color) = 0;
+	virtual void voxel_rt_gi_world_set_force_no_rt_fallback(RID p_world, bool p_force) = 0;
+	virtual void voxel_rt_gi_world_upsert_chunk_proxy(RID p_world, int64_t p_chunk_key, const PackedByteArray &p_vertices_bytes, const PackedByteArray &p_indices_bytes, const PackedByteArray &p_primitives_bytes) = 0;
+	virtual void voxel_rt_gi_world_remove_chunk_proxy(RID p_world, int64_t p_chunk_key) = 0;
+	virtual void voxel_rt_gi_world_register_shared_asset(RID p_world, int64_t p_asset_key, const PackedByteArray &p_vertices_bytes, const PackedByteArray &p_indices_bytes, const PackedByteArray &p_primitives_bytes) = 0;
+	virtual void voxel_rt_gi_world_unregister_shared_asset(RID p_world, int64_t p_asset_key) = 0;
+	virtual void voxel_rt_gi_world_update_dynamic_instances(RID p_world, const PackedByteArray &p_instance_bytes, bool p_replace_all) = 0;
+	virtual void voxel_rt_gi_world_upload_voxel_masks(RID p_world, int p_level, const Vector3i &p_box_min, const Vector3i &p_box_size, const PackedByteArray &p_masks_u16_bytes, const PackedByteArray &p_split_keys_bytes, bool p_clear_box_only) = 0;
+	virtual void voxel_rt_gi_world_push_invalidation_boxes(RID p_world, int p_level, const PackedByteArray &p_boxes_i32_bytes, bool p_mark_skyvis_dirty) = 0;
+	virtual void voxel_rt_gi_world_update_local_lights(RID p_world, const PackedByteArray &p_lights_bytes) = 0;
+	virtual void voxel_rt_gi_world_set_emissive_palette(RID p_world, const PackedByteArray &p_rgba_f32_bytes) = 0;
+	virtual RID voxel_rt_gi_viewport_get_water_reflection_rd_rid(RID p_viewport) const = 0;
+	virtual RID voxel_rt_gi_viewport_get_debug_rd_rid(RID p_viewport) const = 0;
+
 	/* LIGHT API */
 
 	virtual RID directional_light_create() = 0;

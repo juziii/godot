@@ -196,6 +196,14 @@ bool sc_vertex_skinning_8_bones() {
 	return ((sc_packed_1() >> 17) & 1U) != 0;
 }
 
+bool sc_voxel_rt_gi_ambient_only() {
+	return ((sc_packed_1() >> 18) & 1U) != 0;
+}
+
+bool sc_voxel_rt_gi_local_light_vis() {
+	return ((sc_packed_1() >> 19) & 1U) != 0;
+}
+
 float sc_luminance_multiplier() {
 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
 	return 1.0;
@@ -563,6 +571,18 @@ layout(set = 1, binding = 38, std430) buffer restrict MaterialFeedbackBuffer {
 	uint data[];
 }
 material_feedback;
+#endif
+
+#ifndef MODE_RENDER_SDF
+layout(set = 1, binding = 39) uniform utexture2D voxel_rt_gi_light_vis_buffer;
+layout(set = 1, binding = 40, std430) restrict readonly buffer VoxelRtGiLightMap {
+	uint omni_count;
+	uint spot_count;
+	uint pad0;
+	uint pad1;
+	uint entries[]; // (gi_idx << 8u) | (shadow_slot & 0xFFu); 0xFFu = unshadowed
+}
+voxel_rt_gi_light_map;
 #endif
 
 /* Set 2 Skeleton & Instancing (can change per item) */

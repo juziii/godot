@@ -1198,6 +1198,35 @@ public:
 	FUNC2(gpu_scene_update_instances_packed, RID, const PackedByteArray &)
 	FUNC2(gpu_scene_free_instances, RID, const PackedInt32Array &)
 
+	/* VOXEL RT GI API */
+
+	virtual bool voxel_rt_gi_is_supported() const override {
+		return RSG::rasterizer->voxel_rt_gi_is_supported();
+	}
+	virtual RID voxel_rt_gi_world_create() override {
+		return RSG::rasterizer->voxel_rt_gi_world_create();
+	}
+	FUNC2(voxel_rt_gi_viewport_bind_world, RID, RID)
+	FUNC2(voxel_rt_gi_world_set_config_packed, RID, const PackedByteArray &)
+	FUNC2(voxel_rt_gi_world_set_frame_params_packed, RID, const PackedByteArray &)
+	FUNC3(voxel_rt_gi_world_set_debug_mode, RID, int, const Color &)
+	FUNC2(voxel_rt_gi_world_set_force_no_rt_fallback, RID, bool)
+	FUNC5(voxel_rt_gi_world_upsert_chunk_proxy, RID, int64_t, const PackedByteArray &, const PackedByteArray &, const PackedByteArray &)
+	FUNC2(voxel_rt_gi_world_remove_chunk_proxy, RID, int64_t)
+	FUNC5(voxel_rt_gi_world_register_shared_asset, RID, int64_t, const PackedByteArray &, const PackedByteArray &, const PackedByteArray &)
+	FUNC2(voxel_rt_gi_world_unregister_shared_asset, RID, int64_t)
+	FUNC3(voxel_rt_gi_world_update_dynamic_instances, RID, const PackedByteArray &, bool)
+	FUNC7(voxel_rt_gi_world_upload_voxel_masks, RID, int, const Vector3i &, const Vector3i &, const PackedByteArray &, const PackedByteArray &, bool)
+	FUNC4(voxel_rt_gi_world_push_invalidation_boxes, RID, int, const PackedByteArray &, bool)
+	FUNC2(voxel_rt_gi_world_update_local_lights, RID, const PackedByteArray &)
+	FUNC2(voxel_rt_gi_world_set_emissive_palette, RID, const PackedByteArray &)
+	virtual RID voxel_rt_gi_viewport_get_water_reflection_rd_rid(RID p_viewport) const override {
+		return RSG::rasterizer->voxel_rt_gi_viewport_get_water_reflection_rd_rid(p_viewport);
+	}
+	virtual RID voxel_rt_gi_viewport_get_debug_rd_rid(RID p_viewport) const override {
+		return RSG::rasterizer->voxel_rt_gi_viewport_get_debug_rd_rid(p_viewport);
+	}
+
 	/* STATUS INFORMATION */
 
 #undef server_name
