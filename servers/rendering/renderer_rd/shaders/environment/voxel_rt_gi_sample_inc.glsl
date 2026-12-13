@@ -55,6 +55,11 @@ void vgi_fetch_cell_data(ivec3 logical_cell, uint level, uint sub_part, uint loo
 			sh_r = s.sh_r;
 			sh_g = s.sh_g;
 			sh_b = s.sh_b;
+			if (sky_vis.b < 0.25) {
+				uint cm = vgi_fetch_edge_mask(logical_cell, level, fp);
+				float fallback_vis = ((cm & VGI_CELL_INDOOR) != 0u) ? 0.0 : 1.0;
+				sky_vis = vec4(fallback_vis, 0.5, 1.0, 0.5);
+			}
 			return;
 		}
 	}
@@ -69,6 +74,11 @@ void vgi_fetch_cell_data(ivec3 logical_cell, uint level, uint sub_part, uint loo
 		sh_r = texelFetch(sampler3D(sh_r_l1, nearest_clamp), tc, 0);
 		sh_g = texelFetch(sampler3D(sh_g_l1, nearest_clamp), tc, 0);
 		sh_b = texelFetch(sampler3D(sh_b_l1, nearest_clamp), tc, 0);
+	}
+	if (sky_vis.b < 0.25) {
+		uint cm = vgi_fetch_edge_mask(logical_cell, level, fp);
+		float fallback_vis = ((cm & VGI_CELL_INDOOR) != 0u) ? 0.0 : 1.0;
+		sky_vis = vec4(fallback_vis, 0.5, 1.0, 0.5);
 	}
 }
 
@@ -295,12 +305,12 @@ bool vgi_sample_level(vec3 world_pos_m, vec3 world_normal, vec3 anchor_m, float 
 	if (dir_len > 1e-3) {
 		sky_wrap = clamp(dot(world_normal, sky_dir / dir_len) * 0.45 + 0.55, 0.15, 1.0);
 	}
-	vec3 sky_col = mix(sky_horizon, sky_zenith, clamp(world_normal.y * 0.5 + 0.5, 0.0, 1.0));
+	vec3 sky_col = mix(sky_horizon, sky_zenith, clamp(world_normal.y * 0.35 + 0.35, 0.0, 0.70));
 	out_sky_irr = sky_col * (accum_sky.r * sky_wrap);
 	return true;
 }
 
-vec3 vgi_sample_indirect_irradiance(vec3 world_pos_m, vec3 world_normal, FVoxelRtGiFrameParams fp, uint lookup_mask) {
+bool vgi_try_sample_indirect_irradiance(vec3 world_pos_m, vec3 world_normal, FVoxelRtGiFrameParams fp, uint lookup_mask, out vec3 out_indirect) {
 	vec3 irr_l0, sky_l0;
 	uint mask_l0 = 0u;
 	bool ok_l0 = vgi_sample_level(world_pos_m, world_normal, fp.anchor_l0_m, fp.cell_size_l0_m, fp.dims_l0,
@@ -313,14 +323,16 @@ vec3 vgi_sample_indirect_irradiance(vec3 world_pos_m, vec3 world_normal, FVoxelR
 			if ((mask_l0 & VGI_CELL_INDOOR) != 0u) {
 				total = max(total, vec3(fp.min_indoor_ambient));
 			}
-			return vgi_clamp_saturation(total, fp.indirect_saturation_limit);
+			out_indirect = vgi_clamp_saturation(total, fp.indirect_saturation_limit);
+			return true;
 		}
 		// Smooth transition near L0 boundary.
 		vec3 rel = (world_pos_m - fp.anchor_l0_m) / (vec3(fp.dims_l0) * fp.cell_size_l0_m);
 		vec3 edge_dist = min(rel, vec3(1.0) - rel);
 		float min_edge = min(edge_dist.x, min(edge_dist.y, edge_dist.z));
 		if (min_edge >= 0.08) {
-			return vgi_clamp_saturation(total, fp.indirect_saturation_limit);
+			out_indirect = vgi_clamp_saturation(total, fp.indirect_saturation_limit);
+			return true;
 		}
 		vec3 irr_l1, sky_l1;
 		uint mask_l1;
@@ -329,16 +341,25 @@ vec3 vgi_sample_indirect_irradiance(vec3 world_pos_m, vec3 world_normal, FVoxelR
 			float blend = clamp(min_edge / 0.08, 0.0, 1.0);
 			total = mix(irr_l1 + sky_l1, total, blend);
 		}
-		return vgi_clamp_saturation(total, fp.indirect_saturation_limit);
+		out_indirect = vgi_clamp_saturation(total, fp.indirect_saturation_limit);
+		return true;
 	}
 
 	vec3 irr_l1, sky_l1;
 	uint mask_l1;
 	if (vgi_sample_level(world_pos_m, world_normal, fp.anchor_l1_m, fp.cell_size_l1_m, fp.dims_l1,
 			1u, lookup_mask, fp.sky_zenith_color, fp.sky_horizon_color, fp, irr_l1, sky_l1, mask_l1)) {
-		return vgi_clamp_saturation(irr_l1 + sky_l1, fp.indirect_saturation_limit);
+		out_indirect = vgi_clamp_saturation(irr_l1 + sky_l1, fp.indirect_saturation_limit);
+		return true;
 	}
-	return fp.sky_horizon_color * 0.25;
+	out_indirect = mix(fp.sky_horizon_color, fp.sky_zenith_color, clamp(world_normal.y * 0.35 + 0.35, 0.0, 0.70));
+	return false;
+}
+
+vec3 vgi_sample_indirect_irradiance(vec3 world_pos_m, vec3 world_normal, FVoxelRtGiFrameParams fp, uint lookup_mask) {
+	vec3 result;
+	vgi_try_sample_indirect_irradiance(world_pos_m, world_normal, fp, lookup_mask, result);
+	return result;
 }
 
 #endif // VOXEL_RT_GI_SAMPLE_INC_GLSL

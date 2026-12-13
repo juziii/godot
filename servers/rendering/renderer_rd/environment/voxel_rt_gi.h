@@ -325,6 +325,8 @@ private:
 		RID sh_b_3d[2];
 
 		Vector<uint8_t> cpu_edge_masks_bytes[2];
+		Vector<uint32_t> cpu_texel_world_key[2];
+		Vector<uint8_t> cpu_skyvis_queued[2];
 		bool edge_mask_dirty[2] = { false, false };
 		bool active_lists_dirty = false;
 		bool split_tables_dirty = false;
@@ -376,7 +378,10 @@ private:
 		RID skyvis_work_buffer;
 		uint32_t skyvis_work_capacity = 0;
 		uint32_t skyvis_pending_count = 0;
-		LocalVector<uint64_t> skyvis_pending_items;
+		LocalVector<uint64_t> skyvis_pending_items[2];
+		LocalVector<uint32_t> clear_cells_pending;
+		RID clear_work_buffer;
+		uint32_t clear_work_capacity = 0;
 
 		// Staging buffer & atomic counter.
 		RID staging_buffer;
@@ -412,9 +417,14 @@ private:
 	std::atomic<bool> rt_supported{ false };
 	bool shaders_initialized = false;
 
+	enum SkyvisVariant {
+		SKYVIS_VARIANT_TRACE = 0,
+		SKYVIS_VARIANT_CLEAR = 1,
+		SKYVIS_VARIANT_MAX = 2,
+	};
 	VoxelRtGiSkyvisShaderRD skyvis_shader;
 	RID skyvis_version;
-	PipelineDeferredRD skyvis_pipeline;
+	PipelineDeferredRD skyvis_pipelines[SKYVIS_VARIANT_MAX];
 
 	enum InjectVariant {
 		INJECT_VARIANT_INJECT = 0,

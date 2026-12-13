@@ -364,7 +364,9 @@ void VoxelRTGI::free() {
 		viewport_to_debug_rd.clear();
 	}
 
-	skyvis_pipeline.free();
+	for (int i = 0; i < SKYVIS_VARIANT_MAX; i++) {
+		skyvis_pipelines[i].free();
+	}
 	for (int i = 0; i < INJECT_VARIANT_MAX; i++) {
 		inject_pipelines[i].free();
 	}
@@ -412,13 +414,16 @@ void VoxelRTGI::_ensure_shaders() {
 	{
 		Vector<String> modes;
 		modes.push_back("");
+		modes.push_back("#define MODE_CLEAR_CELLS\n");
 		skyvis_shader.initialize(modes);
 		skyvis_version = skyvis_shader.version_create();
-		RID sh = skyvis_shader.version_get_shader(skyvis_version, 0);
-		if (sh.is_null()) {
-			ok = false;
-		} else {
-			skyvis_pipeline.create_compute_pipeline(sh);
+		for (int i = 0; i < SKYVIS_VARIANT_MAX; i++) {
+			RID sh = skyvis_shader.version_get_shader(skyvis_version, i);
+			if (sh.is_null()) {
+				ok = false;
+			} else {
+				skyvis_pipelines[i].create_compute_pipeline(sh);
+			}
 		}
 	}
 
@@ -625,8 +630,14 @@ void VoxelRTGI::_release_world_gpu_resources(WorldState *p_world) {
 		_vgi_free_rid(p_world->sh_g_3d[i]);
 		_vgi_free_rid(p_world->sh_b_3d[i]);
 		p_world->cpu_edge_masks_bytes[i].clear();
+		p_world->cpu_texel_world_key[i].clear();
+		p_world->cpu_skyvis_queued[i].clear();
+		p_world->skyvis_pending_items[i].clear();
 		p_world->edge_mask_dirty[i] = false;
 	}
+	p_world->clear_cells_pending.clear();
+	_vgi_free_rid(p_world->clear_work_buffer);
+	p_world->clear_work_capacity = 0;
 
 	_vgi_free_rid(p_world->primitive_buffer);
 	p_world->primitive_capacity = 0;
@@ -654,7 +665,6 @@ void VoxelRTGI::_release_world_gpu_resources(WorldState *p_world) {
 	_vgi_free_rid(p_world->skyvis_work_buffer);
 	p_world->skyvis_work_capacity = 0;
 	p_world->skyvis_pending_count = 0;
-	p_world->skyvis_pending_items.clear();
 
 	_vgi_free_rid(p_world->staging_buffer);
 	_vgi_free_rid(p_world->staging_counter_buffer);
@@ -694,6 +704,10 @@ void VoxelRTGI::_ensure_world_gpu_resources(WorldState *p_world) {
 		const uint64_t total_cells = uint64_t(dims[lvl].x) * uint64_t(dims[lvl].y) * uint64_t(dims[lvl].z);
 		p_world->cpu_edge_masks_bytes[lvl].resize(int64_t(total_cells * sizeof(uint16_t)));
 		memset(p_world->cpu_edge_masks_bytes[lvl].ptrw(), 0, p_world->cpu_edge_masks_bytes[lvl].size());
+		p_world->cpu_texel_world_key[lvl].resize(int64_t(total_cells));
+		memset(p_world->cpu_texel_world_key[lvl].ptrw(), 0, size_t(total_cells) * sizeof(uint32_t));
+		p_world->cpu_skyvis_queued[lvl].resize(int64_t(total_cells));
+		memset(p_world->cpu_skyvis_queued[lvl].ptrw(), 0, size_t(total_cells));
 		p_world->edge_mask_dirty[lvl] = true;
 
 		RD::TextureFormat tf_mask;
@@ -714,7 +728,7 @@ void VoxelRTGI::_ensure_world_gpu_resources(WorldState *p_world) {
 		tf_sky.depth = uint32_t(dims[lvl].z);
 		tf_sky.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 		p_world->sky_vis_3d[lvl] = RD::get_singleton()->texture_create(tf_sky, RD::TextureView());
-		RD::get_singleton()->texture_clear(p_world->sky_vis_3d[lvl], Color(0, 0.5f, 1.0f, 0.5f), 0, 1, 0, 1);
+		RD::get_singleton()->texture_clear(p_world->sky_vis_3d[lvl], Color(0, 0, 0, 0), 0, 1, 0, 1);
 
 		RD::TextureFormat tf_sh = tf_sky;
 		tf_sh.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
@@ -1085,13 +1099,13 @@ void VoxelRTGI::_rebuild_active_and_skyvis_lists(WorldState *p_world) {
 }
 
 void VoxelRTGI::_dispatch_skyvis_and_inject(WorldState *p_world) {
-	if (!p_world->gpu_allocated || p_world->frame_params.pause_freeze) {
+	if (!p_world->gpu_allocated) {
 		return;
 	}
 
 	RD *rd = RD::get_singleton();
 
-	// 1. Upload coalesced dirty edge masks if modified since last frame.
+	// 1. Always upload coalesced dirty edge masks if modified since last frame.
 	for (int lvl = 0; lvl < 2; lvl++) {
 		if (p_world->edge_mask_dirty[lvl]) {
 			rd->texture_update(p_world->edge_mask_3d[lvl], 0, p_world->cpu_edge_masks_bytes[lvl]);
@@ -1099,8 +1113,43 @@ void VoxelRTGI::_dispatch_skyvis_and_inject(WorldState *p_world) {
 		}
 	}
 
-	const uint32_t skyvis_dispatch = MIN(p_world->frame_params.skyvis_budget, p_world->skyvis_pending_count);
-	const uint32_t inject_dispatch = (p_world->active_cell_count > 0) ? MIN(p_world->frame_params.inject_budget, p_world->active_cell_count) : 0u;
+	if (!p_world->clear_cells_pending.is_empty()) {
+		const uint32_t clear_count = p_world->clear_cells_pending.size();
+		_vgi_ensure_storage_buffer<uint32_t>(p_world->clear_work_buffer, p_world->clear_work_capacity, clear_count);
+		rd->buffer_update(p_world->clear_work_buffer, 0, clear_count * uint32_t(sizeof(uint32_t)), p_world->clear_cells_pending.ptr());
+
+		LocalVector<RD::Uniform> uniforms;
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p_world->frame_params_ubo));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, p_world->clear_work_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, p_world->sky_vis_3d[0]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, p_world->sky_vis_3d[1]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_world->sh_r_3d[0]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, p_world->sh_g_3d[0]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, p_world->sh_b_3d[0]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, p_world->sh_r_3d[1]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, p_world->sh_g_3d[1]));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, p_world->sh_b_3d[1]));
+
+		uint32_t push[4] = { clear_count, 0u, 0u, 0u };
+		RID shader_rd = skyvis_shader.version_get_shader(skyvis_version, SKYVIS_VARIANT_CLEAR);
+		RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
+		rd->draw_command_begin_label("VoxelRTGI.ClearCells");
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, skyvis_pipelines[SKYVIS_VARIANT_CLEAR].get_rid());
+		rd->compute_list_bind_uniform_set(cl, uset, 0);
+		rd->compute_list_set_push_constant(cl, push, sizeof(push));
+		rd->compute_list_dispatch_threads(cl, clear_count, 1, 1);
+		rd->compute_list_end();
+		rd->draw_command_end_label();
+		p_world->clear_cells_pending.clear();
+	}
+
+	const uint32_t pending_total = p_world->skyvis_pending_items[0].size() + p_world->skyvis_pending_items[1].size();
+	p_world->skyvis_pending_count = pending_total;
+	const uint32_t skyvis_dispatch = MIN(p_world->frame_params.skyvis_budget, pending_total);
+	const uint32_t inject_dispatch = (!p_world->frame_params.pause_freeze && p_world->active_cell_count > 0)
+			? MIN(p_world->frame_params.inject_budget, p_world->active_cell_count)
+			: 0u;
 	if (skyvis_dispatch == 0u && inject_dispatch == 0u) {
 		return;
 	}
@@ -1112,11 +1161,37 @@ void VoxelRTGI::_dispatch_skyvis_and_inject(WorldState *p_world) {
 	RID active_buf = p_world->active_cell_buffer.is_valid() ? p_world->active_cell_buffer : default_storage_buffer;
 
 	if (skyvis_dispatch > 0u) {
-		_vgi_ensure_storage_buffer<uint64_t>(p_world->skyvis_work_buffer, p_world->skyvis_work_capacity, skyvis_dispatch);
-		const uint32_t start_idx = p_world->skyvis_pending_items.size() - skyvis_dispatch;
-		rd->buffer_update(p_world->skyvis_work_buffer, 0, skyvis_dispatch * uint32_t(sizeof(uint64_t)), p_world->skyvis_pending_items.ptr() + start_idx);
-		p_world->skyvis_pending_items.resize(start_idx);
-		p_world->skyvis_pending_count = p_world->skyvis_pending_items.size();
+		LocalVector<uint64_t> batch_items;
+		batch_items.reserve(skyvis_dispatch);
+		const Vector3i dims[2] = { p_world->config.l0_dims, p_world->config.l1_dims };
+		const Vector3i anchor_cells[2] = {
+			_vgi_anchor_cell(p_world->frame_params.anchor_l0_m, p_world->config.l0_cell_size_m),
+			_vgi_anchor_cell(p_world->frame_params.anchor_l1_m, p_world->config.l1_cell_size_m)
+		};
+		for (int lvl = 0; lvl < 2 && batch_items.size() < skyvis_dispatch; lvl++) {
+			LocalVector<uint64_t> &q = p_world->skyvis_pending_items[lvl];
+			const uint32_t take = MIN(skyvis_dispatch - batch_items.size(), q.size());
+			const uint32_t start_idx = q.size() - take;
+			uint8_t *queued = p_world->cpu_skyvis_queued[lvl].ptrw();
+			for (uint32_t i = start_idx; i < q.size(); i++) {
+				const uint64_t entry = q[i];
+				batch_items.push_back(entry);
+				const uint32_t p = uint32_t(entry & 0xFFFFFFFFu);
+				const uint32_t sub_part = (p >> 31u) & 1u;
+				if (sub_part == 0u) {
+					const Vector3i lc(int32_t(p & 0x3FFu), int32_t((p >> 10u) & 0x3FFu), int32_t((p >> 20u) & 0x3FFu));
+					if (lc.x < dims[lvl].x && lc.y < dims[lvl].y && lc.z < dims[lvl].z) {
+						const Vector3i tc = _vgi_world_to_texel(anchor_cells[lvl] + lc, dims[lvl]);
+						queued[_vgi_cell_flat_index(tc, dims[lvl])] = 0u;
+					}
+				}
+			}
+			q.resize(start_idx);
+		}
+		p_world->skyvis_pending_count = p_world->skyvis_pending_items[0].size() + p_world->skyvis_pending_items[1].size();
+
+		_vgi_ensure_storage_buffer<uint64_t>(p_world->skyvis_work_buffer, p_world->skyvis_work_capacity, batch_items.size());
+		rd->buffer_update(p_world->skyvis_work_buffer, 0, batch_items.size() * uint32_t(sizeof(uint64_t)), batch_items.ptr());
 
 		LocalVector<RD::Uniform> uniforms;
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p_world->frame_params_ubo));
@@ -1131,13 +1206,13 @@ void VoxelRTGI::_dispatch_skyvis_and_inject(WorldState *p_world) {
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, p_world->sky_vis_3d[1]));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, p_world->split_pool_buffer));
 
-		RID shader_rd = skyvis_shader.version_get_shader(skyvis_version, 0);
+		RID shader_rd = skyvis_shader.version_get_shader(skyvis_version, SKYVIS_VARIANT_TRACE);
 		RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rd, 0, uniforms);
 		rd->draw_command_begin_label("VoxelRTGI.SkyVis");
 		RD::ComputeListID cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(cl, skyvis_pipeline.get_rid());
+		rd->compute_list_bind_compute_pipeline(cl, skyvis_pipelines[SKYVIS_VARIANT_TRACE].get_rid());
 		rd->compute_list_bind_uniform_set(cl, uset, 0);
-		rd->compute_list_dispatch_threads(cl, skyvis_dispatch, 1, 1);
+		rd->compute_list_dispatch_threads(cl, batch_items.size(), 1, 1);
 		rd->compute_list_end();
 		rd->draw_command_end_label();
 	}
@@ -1522,7 +1597,12 @@ void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Ve
 	}
 
 	const Vector3i dims = p_level == 0u ? world->config.l0_dims : world->config.l1_dims;
+	const Vector3i anchor_cell = p_level == 0u
+			? _vgi_anchor_cell(world->frame_params.anchor_l0_m, world->config.l0_cell_size_m)
+			: _vgi_anchor_cell(world->frame_params.anchor_l1_m, world->config.l1_cell_size_m);
 	uint16_t *dst_masks = reinterpret_cast<uint16_t *>(world->cpu_edge_masks_bytes[p_level].ptrw());
+	uint32_t *world_keys = world->cpu_texel_world_key[p_level].ptrw();
+	uint8_t *queued = world->cpu_skyvis_queued[p_level].ptrw();
 	const uint16_t *src_masks = p_clear_box_only ? nullptr : reinterpret_cast<const uint16_t *>(p_masks_u16_bytes.ptr());
 	const uint32_t split_cap = MAX(256u, world->config.split_pool_capacity);
 
@@ -1533,12 +1613,29 @@ void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Ve
 				const Vector3i wc(p_box_min.x + dx, p_box_min.y + dy, p_box_min.z + dz);
 				const Vector3i tc = _vgi_world_to_texel(wc, dims);
 				const uint64_t flat = _vgi_cell_flat_index(tc, dims);
-				const uint16_t new_mask = p_clear_box_only ? 0u : src_masks[src_idx];
+				const uint16_t old_mask = dst_masks[flat];
+				uint16_t new_mask = p_clear_box_only ? 0u : src_masks[src_idx];
 				dst_masks[flat] = new_mask;
 
+				const uint32_t wc_key = p_clear_box_only
+						? 0u
+						: ((uint32_t(wc.x) & 0x3FFu) | ((uint32_t(wc.y) & 0x3FFu) << 10u) | ((uint32_t(wc.z) & 0x3FFu) << 20u) | (1u << 31u));
+				const bool wrapped_or_solids_flipped = (world_keys[flat] != wc_key) || ((old_mask & VGI_CELL_SOLID_BIT) != (new_mask & VGI_CELL_SOLID_BIT));
+				if (wrapped_or_solids_flipped) {
+					world_keys[flat] = wc_key;
+					queued[flat] = 0u;
+					const uint32_t clear_item = (uint32_t(tc.x) & 0x3FFu) |
+							((uint32_t(tc.y) & 0x3FFu) << 10u) |
+							((uint32_t(tc.z) & 0x3FFu) << 20u) |
+							((p_level & 1u) << 30u);
+					world->clear_cells_pending.push_back(clear_item);
+				}
+
 				const uint32_t key = _vgi_pack_split_key(wc, p_level);
-				const bool needs_split = !p_clear_box_only && ((new_mask & VGI_CELL_VALID_BIT) != 0u) && ((new_mask & VGI_CELL_SOLID_BIT) == 0u) && ((new_mask & VGI_SPLIT_MASK_BITS) != 0u);
+				const bool is_valid_air = !p_clear_box_only && ((new_mask & VGI_CELL_VALID_BIT) != 0u) && ((new_mask & VGI_CELL_SOLID_BIT) == 0u);
+				const bool needs_split = is_valid_air && ((new_mask & VGI_SPLIT_MASK_BITS) != 0u);
 				uint32_t *existing_slot = world->split_key_to_slot.getptr(key);
+				uint32_t assigned_slot = existing_slot != nullptr ? *existing_slot : UINT32_MAX;
 				if (needs_split) {
 					if (existing_slot == nullptr) {
 						uint32_t slot = UINT32_MAX;
@@ -1551,16 +1648,35 @@ void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Ve
 						if (slot < split_cap) {
 							world->split_key_to_slot.insert(key, slot);
 							world->split_tables_dirty = true;
+							assigned_slot = slot;
 						}
 					}
 				} else if (existing_slot != nullptr) {
 					world->split_free_slots.push_back(*existing_slot);
 					world->split_key_to_slot.erase(key);
 					world->split_tables_dirty = true;
+					assigned_slot = UINT32_MAX;
+				}
+
+				if (is_valid_air) {
+					// Boost fast ticks so newly streamed or modified air cells converge immediately in inject pass,
+					// and queue sky visibility tracing right after masks arrive instead of racing ahead of upload.
+					dst_masks[flat] = (new_mask & ~VGI_FAST_TICKS_MASK) | (7u << VGI_FAST_TICKS_SHIFT);
+					const Vector3i lc = wc - anchor_cell;
+					if (lc.x >= 0 && lc.x < dims.x && lc.y >= 0 && lc.y < dims.y && lc.z >= 0 && lc.z < dims.z && queued[flat] == 0u) {
+						queued[flat] = 1u;
+						const uint32_t p0 = _vgi_pack_logical_work_item(lc, p_level, 0u);
+						world->skyvis_pending_items[p_level].push_back(uint64_t(p0) | (uint64_t(UINT32_MAX) << 32));
+						if (needs_split && assigned_slot < split_cap) {
+							const uint32_t p1 = _vgi_pack_logical_work_item(lc, p_level, 1u);
+							world->skyvis_pending_items[p_level].push_back(uint64_t(p1) | (uint64_t(assigned_slot) << 32));
+						}
+					}
 				}
 			}
 		}
 	}
+	world->skyvis_pending_count = world->skyvis_pending_items[0].size() + world->skyvis_pending_items[1].size();
 
 	// Optional explicit split keys list (if caller provides extra keys).
 	if (!p_split_keys_bytes.is_empty() && (p_split_keys_bytes.size() % 4) == 0) {
@@ -1602,6 +1718,7 @@ void VoxelRTGI::world_push_invalidation_boxes(RID p_world, uint32_t p_level, con
 			? _vgi_anchor_cell(world->frame_params.anchor_l0_m, world->config.l0_cell_size_m)
 			: _vgi_anchor_cell(world->frame_params.anchor_l1_m, world->config.l1_cell_size_m);
 	uint16_t *masks = reinterpret_cast<uint16_t *>(world->cpu_edge_masks_bytes[p_level].ptrw());
+	uint8_t *queued = world->cpu_skyvis_queued[p_level].ptrw();
 	const int32_t *boxes = reinterpret_cast<const int32_t *>(p_boxes_i32_bytes.ptr());
 	const int64_t box_count = p_boxes_i32_bytes.size() / BOX_STRIDE;
 
@@ -1628,14 +1745,15 @@ void VoxelRTGI::world_push_invalidation_boxes(RID p_world, uint32_t p_level, con
 					masks[flat] = (m & ~VGI_FAST_TICKS_MASK) | (7u << VGI_FAST_TICKS_SHIFT);
 					world->invalidation_count++;
 
-					if (p_mark_skyvis_dirty) {
+					if (p_mark_skyvis_dirty && queued[flat] == 0u) {
+						queued[flat] = 1u;
 						const uint32_t p0 = _vgi_pack_logical_work_item(lc, p_level, 0u);
-						world->skyvis_pending_items.push_back(uint64_t(p0) | (uint64_t(UINT32_MAX) << 32));
+						world->skyvis_pending_items[p_level].push_back(uint64_t(p0) | (uint64_t(UINT32_MAX) << 32));
 						if ((m & VGI_SPLIT_MASK_BITS) != 0u) {
 							const uint32_t *slot_ptr = world->split_key_to_slot.getptr(_vgi_pack_split_key(wc, p_level));
 							if (slot_ptr != nullptr) {
 								const uint32_t p1 = _vgi_pack_logical_work_item(lc, p_level, 1u);
-								world->skyvis_pending_items.push_back(uint64_t(p1) | (uint64_t(*slot_ptr) << 32));
+								world->skyvis_pending_items[p_level].push_back(uint64_t(p1) | (uint64_t(*slot_ptr) << 32));
 							}
 						}
 					}
@@ -1643,7 +1761,7 @@ void VoxelRTGI::world_push_invalidation_boxes(RID p_world, uint32_t p_level, con
 			}
 		}
 	}
-	world->skyvis_pending_count = world->skyvis_pending_items.size();
+	world->skyvis_pending_count = world->skyvis_pending_items[0].size() + world->skyvis_pending_items[1].size();
 	world->edge_mask_dirty[p_level] = true;
 }
 
@@ -1904,7 +2022,7 @@ void VoxelRTGI::process_pre_opaque(const RenderDataRD *p_render_data, const Ref<
 
 	// Update per-frame UBO matching GLSL FVoxelRtGiFrameParams.
 	world->frame_counter++;
-	const uint32_t skyvis_dispatch = world->frame_params.pause_freeze ? 0u : MIN(world->frame_params.skyvis_budget, world->skyvis_pending_count);
+	const uint32_t skyvis_dispatch = MIN(world->frame_params.skyvis_budget, world->skyvis_pending_count);
 	const uint32_t inject_dispatch = (!world->frame_params.pause_freeze && world->active_cell_count > 0u) ? MIN(world->frame_params.inject_budget, world->active_cell_count) : 0u;
 
 	const Transform3D &cam_xf = p_render_data->scene_data->cam_transform;

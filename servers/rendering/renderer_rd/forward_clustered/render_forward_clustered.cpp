@@ -2997,6 +2997,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 
 		using_voxel_rt_gi = !using_voxelgi && !using_sdfgi && !bDeferredRequested && voxel_rt_gi.is_active_for_viewport(p_render_data->viewport);
+		if (using_voxel_rt_gi) {
+			using_ssil = false;
+		}
 		if (!using_voxel_rt_gi && rb.is_valid() && rb->has_custom_data(RB_SCOPE_VOXEL_RT_GI)) {
 			voxel_rt_gi.viewport_release_render_buffers(p_render_data->viewport, rb);
 		}

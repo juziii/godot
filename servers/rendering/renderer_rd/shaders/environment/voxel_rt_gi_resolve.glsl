@@ -485,15 +485,17 @@ void main() {
 			}
 		}
 	}
-	vec3 indirect = vgi_sample_indirect_irradiance(sample_pos_m, world_n, fp, push.split_lookup_mask);
+	vec3 indirect;
+	bool valid = vgi_try_sample_indirect_irradiance(sample_pos_m, world_n, fp, push.split_lookup_mask, indirect);
 
 	if (fp.debug_mode == 2u) {
 		ivec3 c = ivec3(floor((sample_pos_m - fp.anchor_l0_m) / fp.cell_size_l0_m));
 		uint m = (all(greaterThanEqual(c, ivec3(0))) && all(lessThan(c, fp.dims_l0))) ? vgi_fetch_edge_mask(c, 0u, fp) : 0u;
 		indirect = vec3(float((m & 0x0Fu) != 0u), float((m & VGI_CELL_INDOOR) != 0u), float((m & VGI_SPLIT_MASK) != 0u));
+		valid = true;
 	}
 
-	imageStore(ambient_out, pix, vec4(indirect, 1.0));
+	imageStore(ambient_out, pix, vec4(indirect, valid ? 1.0 : 0.0));
 }
 
 #endif

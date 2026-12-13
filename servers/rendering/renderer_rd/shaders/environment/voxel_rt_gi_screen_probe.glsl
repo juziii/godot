@@ -373,7 +373,7 @@ void main() {
 	FVoxelRtGiHit hit = vgi_trace_tlas(ray_origin, dir, 0.06, 36.0, gl_RayFlagsOpaqueEXT);
 	if (hit.hit) {
 		bool exiting_solid = (!hit.double_sided && dot(hit.geo_normal, dir) > 0.0 && hit.t < 0.35);
-		bool clipped_own_wall = (hit.t < 0.14 && dot(probe_n, dir) > 0.35 && abs(dot(hit.geo_normal, probe_n)) > 0.85);
+		bool clipped_own_wall = (hit.t < 0.28 && dot(probe_n, dir) > 0.08 && abs(dot(hit.geo_normal, probe_n)) > 0.80);
 		if (exiting_solid || clipped_own_wall) {
 			float prev_t = hit.t + 0.03;
 			FVoxelRtGiHit retry = vgi_trace_tlas(hit.pos_m + dir * 0.03, dir, 0.02, max(0.5, 36.0 - prev_t), gl_RayFlagsOpaqueEXT);
@@ -400,7 +400,7 @@ void main() {
 		rad = hit.emissive * VGI_PI + hit.albedo * (e_direct + e_indirect);
 		hit_dist = clamp(hit.t, 0.05, 36.0);
 	} else {
-		rad = mix(fp.sky_horizon_color, fp.sky_zenith_color, clamp(dir.y * 0.5 + 0.5, 0.0, 1.0));
+		rad = mix(fp.sky_horizon_color, fp.sky_zenith_color, clamp(dir.y, 0.0, 1.0));
 		hit_dist = 36.0;
 	}
 
@@ -894,7 +894,7 @@ void main() {
 	} else if (best_fallback_coord.x >= 0) {
 		irr = vgi_sample_probe_irr(best_fallback_coord, bent_n);
 	} else {
-		irr = mix(fp.sky_horizon_color, fp.sky_zenith_color, clamp(bent_n.y * 0.5 + 0.5, 0.0, 1.0)) * 0.35;
+		irr = mix(fp.sky_horizon_color, fp.sky_zenith_color, clamp(bent_n.y * 0.35 + 0.35, 0.0, 0.70));
 	}
 
 	irr *= mix(ao, 1.0, 0.15);

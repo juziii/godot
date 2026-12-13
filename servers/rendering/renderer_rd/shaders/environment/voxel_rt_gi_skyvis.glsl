@@ -4,7 +4,9 @@
 
 #VERSION_DEFINES
 
+#ifndef MODE_CLEAR_CELLS
 #extension GL_EXT_ray_query : require
+#endif
 
 #include "voxel_rt_gi_common_inc.glsl"
 
@@ -13,6 +15,51 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std140) uniform FrameParamsBlock {
 	FVoxelRtGiFrameParams fp;
 };
+
+#ifdef MODE_CLEAR_CELLS
+
+layout(set = 0, binding = 1, std430) restrict readonly buffer ClearWorkBuffer {
+	uint clear_items[];
+};
+
+layout(rgba8, set = 0, binding = 2) uniform restrict writeonly image3D sky_vis_l0;
+layout(rgba8, set = 0, binding = 3) uniform restrict writeonly image3D sky_vis_l1;
+layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image3D sh_r_l0;
+layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image3D sh_g_l0;
+layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image3D sh_b_l0;
+layout(rgba16f, set = 0, binding = 7) uniform restrict writeonly image3D sh_r_l1;
+layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image3D sh_g_l1;
+layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image3D sh_b_l1;
+
+layout(push_constant, std430) uniform ClearPush {
+	uint clear_count;
+	uint pad0;
+	uint pad1;
+	uint pad2;
+} push;
+
+void main() {
+	uint idx = gl_GlobalInvocationID.x;
+	if (idx >= push.clear_count) {
+		return;
+	}
+	uint c = clear_items[idx];
+	ivec3 tc = ivec3(int(c & 0x3FFu), int((c >> 10u) & 0x3FFu), int((c >> 20u) & 0x3FFu));
+	uint level = (c >> 30u) & 1u;
+	if (level == 0u) {
+		imageStore(sky_vis_l0, tc, vec4(0.0));
+		imageStore(sh_r_l0, tc, vec4(0.0));
+		imageStore(sh_g_l0, tc, vec4(0.0));
+		imageStore(sh_b_l0, tc, vec4(0.0));
+	} else {
+		imageStore(sky_vis_l1, tc, vec4(0.0));
+		imageStore(sh_r_l1, tc, vec4(0.0));
+		imageStore(sh_g_l1, tc, vec4(0.0));
+		imageStore(sh_b_l1, tc, vec4(0.0));
+	}
+}
+
+#else
 
 layout(set = 0, binding = 1) uniform accelerationStructureEXT tlas;
 
@@ -74,8 +121,8 @@ void main() {
 	uint mask = level == 0u ? imageLoad(edge_mask_l0, tc).r : imageLoad(edge_mask_l1, tc).r;
 	if ((mask & VGI_CELL_SOLID) != 0u) {
 		if (sub_part == 0u) {
-			if (level == 0u) imageStore(sky_vis_l0, tc, vec4(0.0, 0.5, 1.0, 0.5));
-			else imageStore(sky_vis_l1, tc, vec4(0.0, 0.5, 1.0, 0.5));
+			if (level == 0u) imageStore(sky_vis_l0, tc, vec4(0.0));
+			else imageStore(sky_vis_l1, tc, vec4(0.0));
 		}
 		return;
 	}
@@ -114,3 +161,5 @@ void main() {
 		imageStore(sky_vis_l1, tc, sky_val);
 	}
 }
+
+#endif
