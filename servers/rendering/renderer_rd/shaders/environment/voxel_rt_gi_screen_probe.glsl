@@ -328,9 +328,10 @@ vec3 vgi_sp_eval_local_lights(vec3 pos_m, vec3 normal) {
 			continue;
 		}
 		float norm_dist = clamp(dist / max(l.radius_m, 0.001), 0.0, 1.0);
-		float falloff = l.attenuation < 0.0
-			? (1.0 - norm_dist * norm_dist) * (1.0 - norm_dist * norm_dist) / max(0.25, dist * dist)
-			: pow(max(0.0, 1.0 - norm_dist), max(l.attenuation, 0.1));
+		float nd2 = norm_dist * norm_dist;
+		float window = max(0.0, 1.0 - nd2 * nd2);
+		float decay = l.attenuation < 0.0 ? 2.0 : max(l.attenuation, 0.0);
+		float falloff = (window * window) * pow(max(dist, 0.5), -decay);
 		total += l.color * (ndotl * spot_factor * falloff);
 	}
 	return total;
@@ -396,15 +397,15 @@ void main() {
 			}
 		}
 		e_direct += vgi_sp_eval_local_lights(hit.pos_m, hit_n);
-		vec3 e_indirect = vgi_sample_indirect_irradiance(hit.pos_m + hit_n * 0.08, hit_n, fp, push.extra_param);
-		rad = hit.emissive * VGI_PI + hit.albedo * (e_direct + e_indirect);
+		vec3 l_indirect = vgi_sample_indirect_irradiance(hit.pos_m + hit_n * 0.08, hit_n, fp, push.extra_param);
+		rad = hit.emissive + hit.albedo * (e_direct / VGI_PI + l_indirect);
 		hit_dist = clamp(hit.t, 0.05, 36.0);
 	} else {
 		rad = mix(fp.sky_horizon_color, fp.sky_zenith_color, clamp(dir.y, 0.0, 1.0));
 		hit_dist = 36.0;
 	}
 
-	float firefly_cap = max(8.0, (fp.sun_irradiance_scale + 1.0) * 5.0);
+	float firefly_cap = max(6.0, (fp.sun_irradiance_scale / VGI_PI + 1.0) * 4.0);
 	float lum = dot(rad, vec3(0.2126, 0.7152, 0.0722));
 	if (lum > firefly_cap && lum > 1e-4) {
 		rad *= (firefly_cap / lum);
@@ -905,7 +906,9 @@ void main() {
 		ivec3 tc0 = vgi_logical_to_texel(cell_l0, fp, 0u);
 		uint m0 = texelFetch(usampler3D(edge_mask_l0, nearest_clamp), tc0, 0).r;
 		if ((m0 & VGI_CELL_INDOOR) != 0u) {
-			irr = max(irr, vec3(fp.min_indoor_ambient));
+			float sky_luma = dot(0.5 * (fp.sky_zenith_color + fp.sky_horizon_color), vec3(0.2126, 0.7152, 0.0722));
+			float eff_min_indoor = min(fp.min_indoor_ambient, max(0.0015, sky_luma * 0.22));
+			irr = max(irr, vec3(eff_min_indoor));
 		}
 	}
 

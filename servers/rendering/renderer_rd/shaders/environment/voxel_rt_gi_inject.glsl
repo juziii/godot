@@ -180,9 +180,10 @@ vec3 vgi_eval_local_lights_at(vec3 pos_m, vec3 normal, bool has_tlas) {
 			continue;
 		}
 		float norm_dist = clamp(dist / max(l.radius_m, 0.001), 0.0, 1.0);
-		float falloff = l.attenuation < 0.0
-			? (1.0 - norm_dist * norm_dist) * (1.0 - norm_dist * norm_dist) / max(0.25, dist * dist)
-			: pow(max(0.0, 1.0 - norm_dist), max(l.attenuation, 0.1));
+		float nd2 = norm_dist * norm_dist;
+		float window = max(0.0, 1.0 - nd2 * nd2);
+		float decay = l.attenuation < 0.0 ? 2.0 : max(l.attenuation, 0.0);
+		float falloff = (window * window) * pow(max(dist, 0.5), -decay);
 		total += l.color * (ndotl * spot_factor * falloff);
 	}
 	return total;
@@ -246,18 +247,28 @@ void main() {
 		if (has_tlas) {
 			FVoxelRtGiHit hit = vgi_trace_tlas(origin, dir, 0.02, 24.0, gl_RayFlagsOpaqueEXT);
 			if (hit.hit) {
-				vec3 hit_sample_pos = hit.pos_m + hit.normal * 0.08;
-				vec3 e_direct = vec3(0.0);
-				if (fp.sun_dir.y > 0.0 && fp.sun_irradiance_scale > 0.0) {
-					float ndotl = max(0.0, dot(hit.normal, fp.sun_dir));
-					if (ndotl > 0.001 && vgi_trace_shadow(hit.pos_m + hit.normal * 0.04, fp.sun_dir, 0.02, 96.0)) {
-						e_direct += fp.sun_color * (ndotl * fp.sun_irradiance_scale);
+				if (!hit.double_sided && dot(hit.geo_normal, dir) > 0.0) {
+					rad = vec3(0.0);
+				} else {
+					vec3 hit_n = dot(dir, hit.normal) < 0.0 ? hit.normal : -hit.normal;
+					vec3 hit_sample_pos = hit.pos_m + hit_n * 0.08;
+					vec3 e_direct = vec3(0.0);
+					if (fp.sun_dir.y > 0.0 && fp.sun_irradiance_scale > 0.0) {
+						float ndotl = max(0.0, dot(hit_n, fp.sun_dir));
+						if (ndotl > 0.001 && vgi_trace_shadow(hit.pos_m + hit_n * 0.04, fp.sun_dir, 0.02, 96.0)) {
+							e_direct += fp.sun_color * (ndotl * fp.sun_irradiance_scale);
+						}
+					}
+					e_direct += vgi_eval_local_lights_at(hit.pos_m, hit_n, true);
+					vec3 l_indirect = vgi_sample_indirect_irradiance(hit_sample_pos, hit_n, fp, push.split_lookup_mask);
+					// Lambertian outgoing radiance Lo = Le + (rho / PI) * E_direct + rho * L_indirect
+					rad = hit.emissive + hit.albedo * (e_direct / VGI_PI + l_indirect);
+					float firefly_cap = max(6.0, (fp.sun_irradiance_scale / VGI_PI + 1.0) * 4.0);
+					float lum = dot(rad, vec3(0.2126, 0.7152, 0.0722));
+					if (lum > firefly_cap && lum > 1e-4) {
+						rad *= (firefly_cap / lum);
 					}
 				}
-				e_direct += vgi_eval_local_lights_at(hit.pos_m, hit.normal, true);
-				vec3 e_indirect = vgi_sample_indirect_irradiance(hit_sample_pos, hit.normal, fp, push.split_lookup_mask);
-				// Lambertian outgoing radiance Lo = Le + (rho / PI) * (E_direct + E_indirect)
-				rad = hit.emissive + (hit.albedo / VGI_PI) * (e_direct + e_indirect);
 			} else {
 				// Miss: SkyVis handles primary sky visibility separately.
 				rad = vec3(0.0);

@@ -4,7 +4,7 @@
 
 #VERSION_DEFINES
 
-#ifndef MODE_CLEAR_CELLS
+#if !defined(MODE_CLEAR_CELLS) && !defined(MODE_CLEAR_SPLIT_SH)
 #extension GL_EXT_ray_query : require
 #endif
 
@@ -57,6 +57,29 @@ void main() {
 		imageStore(sh_g_l1, tc, vec4(0.0));
 		imageStore(sh_b_l1, tc, vec4(0.0));
 	}
+}
+
+#elif defined(MODE_CLEAR_SPLIT_SH)
+
+layout(set = 0, binding = 1, std430) restrict buffer SplitPoolBuffer {
+	FVoxelRtGiSplitEntry split_pool[];
+};
+
+layout(push_constant, std430) uniform ClearSplitPush {
+	uint split_count;
+	uint pad0;
+	uint pad1;
+	uint pad2;
+} push;
+
+void main() {
+	uint idx = gl_GlobalInvocationID.x;
+	if (idx >= push.split_count || idx >= fp.split_pool_capacity) {
+		return;
+	}
+	split_pool[idx].sh_r = vec4(0.0);
+	split_pool[idx].sh_g = vec4(0.0);
+	split_pool[idx].sh_b = vec4(0.0);
 }
 
 #else

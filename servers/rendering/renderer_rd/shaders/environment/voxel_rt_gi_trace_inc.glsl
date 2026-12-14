@@ -83,15 +83,14 @@ FVoxelRtGiHit vgi_trace_tlas(vec3 origin_m, vec3 dir, float t_min, float t_max, 
 		// Transform normal using upper 3x3; works for rigid & uniform-scale proxies.
 		vec3 world_n = normalize(mat3(obj_to_world) * local_n);
 		res.geo_normal = world_n;
-		if (!front_face) {
-			world_n = -world_n;
-		}
-		res.normal = world_n;
 
 		bool double_sided = (prim.albedo_flags & (1u << 24)) != 0u;
+		bool hit_back = dot(world_n, dir) > 0.0;
 		res.double_sided = double_sided;
 		res.translucent = (prim.albedo_flags & (1u << 25)) != 0u;
-		if (!front_face && double_sided && ((prim.normal_back >> 16u) != 0u)) {
+		res.normal = (double_sided && hit_back) ? -world_n : world_n;
+
+		if (hit_back && double_sided && ((prim.normal_back >> 16u) != 0u)) {
 			res.albedo = vgi_unpack_rgb565(prim.normal_back >> 16u);
 		} else if ((meta.packed_albedo_flags & 0x00FFFFFFu) != 0u) {
 			// Dynamic instance tint override (e.g., painted furniture/doors).

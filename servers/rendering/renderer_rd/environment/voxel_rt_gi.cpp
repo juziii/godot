@@ -49,11 +49,18 @@ VoxelRTGI *VoxelRTGI::singleton = nullptr;
 
 namespace {
 
+constexpr uint16_t VGI_EDGE_ALL_BITS = 0x3Fu;
+constexpr uint16_t VGI_EDGE_Y_BITS = (1u << 4) | (1u << 5);
 constexpr uint16_t VGI_CELL_SOLID_BIT = 1u << 6;
+constexpr uint16_t VGI_CELL_INDOOR_BIT = 1u << 7;
 constexpr uint16_t VGI_SPLIT_MASK_BITS = 3u << 8;
 constexpr uint16_t VGI_CELL_VALID_BIT = 1u << 12;
 constexpr uint16_t VGI_FAST_TICKS_SHIFT = 13u;
 constexpr uint16_t VGI_FAST_TICKS_MASK = 7u << VGI_FAST_TICKS_SHIFT;
+
+_FORCE_INLINE_ float _vgi_luma(float p_r, float p_g, float p_b) {
+	return 0.2126f * p_r + 0.7152f * p_g + 0.0722f * p_b;
+}
 
 constexpr uint32_t VGI_LIGHT_GRID_BIN_STRIDE = 8u;
 constexpr uint32_t VGI_MAX_SHADOWED_LIGHTS = 32u;
@@ -415,6 +422,7 @@ void VoxelRTGI::_ensure_shaders() {
 		Vector<String> modes;
 		modes.push_back("");
 		modes.push_back("#define MODE_CLEAR_CELLS\n");
+		modes.push_back("#define MODE_CLEAR_SPLIT_SH\n");
 		skyvis_shader.initialize(modes);
 		skyvis_version = skyvis_shader.version_create();
 		for (int i = 0; i < SKYVIS_VARIANT_MAX; i++) {
@@ -680,6 +688,10 @@ void VoxelRTGI::_release_world_gpu_resources(WorldState *p_world) {
 
 	p_world->last_water_refl_rd = RID();
 	p_world->last_debug_tex_rd = RID();
+	p_world->has_prev_world_lighting = false;
+	p_world->prev_light_count = 0u;
+	p_world->prev_light_energy_sum = 0.0f;
+	p_world->sh_fast_converge_remaining = 0u;
 	p_world->tlas_valid = false;
 	p_world->tlas_dirty = false;
 	p_world->active_lists_dirty = false;
@@ -1055,10 +1067,28 @@ void VoxelRTGI::_rebuild_active_and_skyvis_lists(WorldState *p_world) {
 	LocalVector<uint64_t> active_items;
 	active_items.reserve(16384);
 
+	static constexpr uint32_t STRAT_BUCKETS = 16u;
+	LocalVector<uint64_t> buckets[STRAT_BUCKETS];
+
 	for (uint32_t lvl = 0; lvl < 2u; lvl++) {
+		for (uint32_t b = 0; b < STRAT_BUCKETS; b++) {
+			buckets[b].clear();
+		}
 		const uint16_t *masks = reinterpret_cast<const uint16_t *>(p_world->cpu_edge_masks_bytes[lvl].ptr());
 		const Vector3i d = dims[lvl];
 		const Vector3i ac = anchor_cells[lvl];
+		const uint16_t near_surface_bits = VGI_CELL_SOLID_BIT | VGI_EDGE_ALL_BITS | VGI_CELL_INDOOR_BIT | VGI_SPLIT_MASK_BITS;
+		const uint16_t self_surface_bits = VGI_EDGE_ALL_BITS | VGI_CELL_INDOOR_BIT | VGI_SPLIT_MASK_BITS;
+		const uint16_t floor_below_bits = VGI_CELL_SOLID_BIT | VGI_EDGE_Y_BITS | VGI_CELL_INDOOR_BIT;
+
+		auto fetch_valid_mask = [&](int32_t p_x, int32_t p_y, int32_t p_z) -> uint16_t {
+			if (p_x < 0 || p_x >= d.x || p_y < 0 || p_y >= d.y || p_z < 0 || p_z >= d.z) {
+				return 0u;
+			}
+			const Vector3i ntc = _vgi_world_to_texel(ac + Vector3i(p_x, p_y, p_z), d);
+			return masks[_vgi_cell_flat_index(ntc, d)];
+		};
+
 		for (int32_t z = 0; z < d.z; z++) {
 			for (int32_t y = 0; y < d.y; y++) {
 				for (int32_t x = 0; x < d.x; x++) {
@@ -1069,18 +1099,57 @@ void VoxelRTGI::_rebuild_active_and_skyvis_lists(WorldState *p_world) {
 					if ((m & VGI_CELL_VALID_BIT) == 0u || (m & VGI_CELL_SOLID_BIT) != 0u) {
 						continue;
 					}
-					// Put fast-tick dirty cells at the front or keep logical items ready for inject round-robin.
+
+					// Prune high-altitude empty sky cells: keep only cells adjacent to surfaces/walls/indoors/floors.
+					bool keep = (m & self_surface_bits) != 0u;
+					if (!keep) {
+						const uint16_t nb[6] = {
+							fetch_valid_mask(x - 1, y, z),
+							fetch_valid_mask(x + 1, y, z),
+							fetch_valid_mask(x, y - 1, z),
+							fetch_valid_mask(x, y + 1, z),
+							fetch_valid_mask(x, y, z - 1),
+							fetch_valid_mask(x, y, z + 1),
+						};
+						for (int a = 0; a < 6; a++) {
+							if ((nb[a] & VGI_CELL_VALID_BIT) != 0u && (nb[a] & near_surface_bits) != 0u) {
+								keep = true;
+								break;
+							}
+						}
+					}
+					if (!keep) {
+						for (int32_t dy = 2; dy <= 3; dy++) {
+							const uint16_t bm = fetch_valid_mask(x, y - dy, z);
+							if ((bm & VGI_CELL_VALID_BIT) != 0u && (bm & floor_below_bits) != 0u) {
+								keep = true;
+								break;
+							}
+						}
+					}
+					if (!keep) {
+						continue;
+					}
+
+					// Stratify into 16 interleaved XZ spatial buckets so partial-budget updates sample the whole domain uniformly.
+					const uint32_t bucket_idx = uint32_t(x & 3) | (uint32_t(z & 3) << 2u);
 					const uint32_t p0 = _vgi_pack_logical_work_item(lc, lvl, 0u);
-					active_items.push_back(uint64_t(p0) | (uint64_t(UINT32_MAX) << 32));
+					buckets[bucket_idx].push_back(uint64_t(p0) | (uint64_t(UINT32_MAX) << 32));
 					if ((m & VGI_SPLIT_MASK_BITS) != 0u) {
 						const uint32_t key = _vgi_pack_split_key(wc, lvl);
 						const uint32_t *slot_ptr = p_world->split_key_to_slot.getptr(key);
 						if (slot_ptr != nullptr) {
 							const uint32_t p1 = _vgi_pack_logical_work_item(lc, lvl, 1u);
-							active_items.push_back(uint64_t(p1) | (uint64_t(*slot_ptr) << 32));
+							buckets[bucket_idx].push_back(uint64_t(p1) | (uint64_t(*slot_ptr) << 32));
 						}
 					}
 				}
+			}
+		}
+
+		for (uint32_t b = 0; b < STRAT_BUCKETS; b++) {
+			for (uint32_t i = 0; i < buckets[b].size(); i++) {
+				active_items.push_back(buckets[b][i]);
 			}
 		}
 	}
@@ -1098,7 +1167,7 @@ void VoxelRTGI::_rebuild_active_and_skyvis_lists(WorldState *p_world) {
 	p_world->active_lists_dirty = false;
 }
 
-void VoxelRTGI::_dispatch_skyvis_and_inject(WorldState *p_world) {
+void VoxelRTGI::_dispatch_skyvis_and_inject(WorldState *p_world, uint32_t p_inject_dispatch) {
 	if (!p_world->gpu_allocated) {
 		return;
 	}
@@ -1147,9 +1216,7 @@ void VoxelRTGI::_dispatch_skyvis_and_inject(WorldState *p_world) {
 	const uint32_t pending_total = p_world->skyvis_pending_items[0].size() + p_world->skyvis_pending_items[1].size();
 	p_world->skyvis_pending_count = pending_total;
 	const uint32_t skyvis_dispatch = MIN(p_world->frame_params.skyvis_budget, pending_total);
-	const uint32_t inject_dispatch = (!p_world->frame_params.pause_freeze && p_world->active_cell_count > 0)
-			? MIN(p_world->frame_params.inject_budget, p_world->active_cell_count)
-			: 0u;
+	const uint32_t inject_dispatch = p_inject_dispatch;
 	if (skyvis_dispatch == 0u && inject_dispatch == 0u) {
 		return;
 	}
@@ -2020,10 +2087,11 @@ void VoxelRTGI::process_pre_opaque(const RenderDataRD *p_render_data, const Ref<
 		RD::get_singleton()->buffer_update(world->view_light_map_buffer, 0, needed_u32 * uint32_t(sizeof(uint32_t)), map_data.ptr());
 	}
 
+	RD *rd = RD::get_singleton();
+
 	// Update per-frame UBO matching GLSL FVoxelRtGiFrameParams.
 	world->frame_counter++;
 	const uint32_t skyvis_dispatch = MIN(world->frame_params.skyvis_budget, world->skyvis_pending_count);
-	const uint32_t inject_dispatch = (!world->frame_params.pause_freeze && world->active_cell_count > 0u) ? MIN(world->frame_params.inject_budget, world->active_cell_count) : 0u;
 
 	const Transform3D &cam_xf = p_render_data->scene_data->cam_transform;
 	Projection correction;
@@ -2032,6 +2100,70 @@ void VoxelRTGI::process_pre_opaque(const RenderDataRD *p_render_data, const Ref<
 	Projection proj = correction * p_render_data->scene_data->cam_projection;
 
 	Vector3 sdir = world->frame_params.sun_dir.length_squared() > 1e-6f ? world->frame_params.sun_dir.normalized() : Vector3(0.0f, 1.0f, 0.0f);
+	const float cur_sky_luma = 0.5f * (_vgi_luma(world->frame_params.sky_zenith_color.r, world->frame_params.sky_zenith_color.g, world->frame_params.sky_zenith_color.b) + _vgi_luma(world->frame_params.sky_horizon_color.r, world->frame_params.sky_horizon_color.g, world->frame_params.sky_horizon_color.b));
+	const float cur_sun_luma = world->frame_params.sun_irradiance_scale * _vgi_luma(world->frame_params.sun_color.r, world->frame_params.sun_color.g, world->frame_params.sun_color.b);
+	float cur_light_energy_sum = 0.0f;
+	for (uint32_t li = 0u; li < world->cpu_lights.size(); li++) {
+		const Vector3 &lc = world->cpu_lights[li].color;
+		cur_light_energy_sum += _vgi_luma(lc.x, lc.y, lc.z);
+	}
+
+	if (world->has_prev_world_lighting) {
+		const float prev_sun_luma = world->prev_world_sun_scale * _vgi_luma(world->prev_world_sun_color.r, world->prev_world_sun_color.g, world->prev_world_sun_color.b);
+		const bool major_sun_jump = Math::abs(cur_sun_luma - prev_sun_luma) > MAX(0.30f, MAX(cur_sun_luma, prev_sun_luma) * 0.55f);
+		const bool major_sky_jump = Math::abs(cur_sky_luma - world->prev_world_sky_luma) > MAX(0.05f, MAX(cur_sky_luma, world->prev_world_sky_luma) * 0.55f);
+		const bool major_dir_jump = (cur_sun_luma > 0.05f || prev_sun_luma > 0.05f) && (world->prev_world_sun_dir.dot(sdir) < 0.94f);
+		if (major_sun_jump || major_sky_jump || major_dir_jump) {
+			for (int lvl = 0; lvl < 2; lvl++) {
+				rd->texture_clear(world->sh_r_3d[lvl], Color(0, 0, 0, 0), 0, 1, 0, 1);
+				rd->texture_clear(world->sh_g_3d[lvl], Color(0, 0, 0, 0), 0, 1, 0, 1);
+				rd->texture_clear(world->sh_b_3d[lvl], Color(0, 0, 0, 0), 0, 1, 0, 1);
+			}
+			if (world->split_next_slot > 0u && world->split_pool_buffer.is_valid()) {
+				const uint32_t split_count = MIN(world->split_next_slot, MAX(256u, world->config.split_pool_capacity));
+				LocalVector<RD::Uniform> clear_uniforms;
+				clear_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, world->frame_params_ubo));
+				clear_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, world->split_pool_buffer));
+				uint32_t clear_push[4] = { split_count, 0u, 0u, 0u };
+				RID clear_sh = skyvis_shader.version_get_shader(skyvis_version, SKYVIS_VARIANT_CLEAR_SPLIT_SH);
+				RID clear_uset = UniformSetCacheRD::get_singleton()->get_cache_vec(clear_sh, 0, clear_uniforms);
+				rd->draw_command_begin_label("VoxelRTGI.ClearSplitSH");
+				RD::ComputeListID cl = rd->compute_list_begin();
+				rd->compute_list_bind_compute_pipeline(cl, skyvis_pipelines[SKYVIS_VARIANT_CLEAR_SPLIT_SH].get_rid());
+				rd->compute_list_bind_uniform_set(cl, clear_uset, 0);
+				rd->compute_list_set_push_constant(cl, clear_push, sizeof(clear_push));
+				rd->compute_list_dispatch_threads(cl, split_count, 1, 1);
+				rd->compute_list_end();
+				rd->draw_command_end_label();
+			}
+			world->inject_cursor = 0u;
+			rb_vgi->has_history = false;
+			world->sh_fast_converge_remaining = MAX(world->sh_fast_converge_remaining, 24u);
+		} else {
+			const bool mod_sun = Math::abs(cur_sun_luma - prev_sun_luma) > MAX(0.04f, MAX(cur_sun_luma, prev_sun_luma) * 0.12f);
+			const bool mod_sky = Math::abs(cur_sky_luma - world->prev_world_sky_luma) > MAX(0.01f, MAX(cur_sky_luma, world->prev_world_sky_luma) * 0.12f);
+			const bool mod_lights = (world->prev_light_count != world->cpu_lights.size()) ||
+					(Math::abs(cur_light_energy_sum - world->prev_light_energy_sum) > MAX(0.25f, MAX(cur_light_energy_sum, world->prev_light_energy_sum) * 0.20f));
+			if (mod_sun || mod_sky || mod_lights) {
+				world->sh_fast_converge_remaining = MAX(world->sh_fast_converge_remaining, 12u);
+			}
+		}
+	}
+	world->prev_world_sun_dir = sdir;
+	world->prev_world_sun_color = world->frame_params.sun_color;
+	world->prev_world_sun_scale = world->frame_params.sun_irradiance_scale;
+	world->prev_world_sky_luma = cur_sky_luma;
+	world->prev_light_count = world->cpu_lights.size();
+	world->prev_light_energy_sum = cur_light_energy_sum;
+	world->has_prev_world_lighting = true;
+
+	const uint32_t staging_cap = MAX(4096u, world->config.staging_capacity);
+	const bool fast_converge = world->sh_fast_converge_remaining > 0u;
+	const uint32_t base_budget = fast_converge ? MAX(world->frame_params.inject_budget * 2u, 16384u) : world->frame_params.inject_budget;
+	const uint32_t inject_dispatch = ((!world->frame_params.pause_freeze || fast_converge) && world->active_cell_count > 0u)
+			? MIN(base_budget, MIN(world->active_cell_count, staging_cap))
+			: 0u;
+
 	if (need_final_gather && rb_vgi->has_history) {
 		const float max_jump_scene = 25.0f / MAX(world->config.world_to_meters, 1e-4f);
 		if (rb_vgi->last_fg_tier != world->config.tier ||
@@ -2040,7 +2172,9 @@ void VoxelRTGI::process_pre_opaque(const RenderDataRD *p_render_data, const Ref<
 				rb_vgi->prev_cam_xf.basis.get_column(2).dot(cam_xf.basis.get_column(2)) < 0.5f ||
 				rb_vgi->prev_sun_scale < 0.0f ||
 				rb_vgi->prev_sun_dir.dot(sdir) < 0.995f ||
-				Math::abs(rb_vgi->prev_sun_scale - world->frame_params.sun_irradiance_scale) > MAX(0.15f, world->frame_params.sun_irradiance_scale * 0.25f)) {
+				Math::abs(rb_vgi->prev_sun_scale - world->frame_params.sun_irradiance_scale) > MAX(0.15f, world->frame_params.sun_irradiance_scale * 0.25f) ||
+				rb_vgi->prev_sky_luma < 0.0f ||
+				Math::abs(rb_vgi->prev_sky_luma - cur_sky_luma) > MAX(0.02f, cur_sky_luma * 0.25f)) {
 			rb_vgi->has_history = false;
 		}
 	}
@@ -2156,7 +2290,7 @@ void VoxelRTGI::process_pre_opaque(const RenderDataRD *p_render_data, const Ref<
 		ubo.z_near = p_render_data->scene_data->z_near;
 		ubo.z_far = p_render_data->scene_data->z_far;
 
-		const float ema = CLAMP(fp.sun_bounce_ema, 0.02f, 1.0f);
+		const float ema = CLAMP(fast_converge ? MAX(fp.sun_bounce_ema, 0.70f) : fp.sun_bounce_ema, 0.02f, 1.0f);
 		memcpy(&ubo.sun_bounce_ema_bits, &ema, 4);
 		ubo.local_light_shadow_mask_bits = 0xFFFFFFFFu;
 		ubo.water_reflection_intensity = cfg.water_reflection_intensity;
@@ -2165,9 +2299,11 @@ void VoxelRTGI::process_pre_opaque(const RenderDataRD *p_render_data, const Ref<
 		RD::get_singleton()->buffer_update(world->frame_params_ubo, 0, sizeof(FrameParamsUBO), &ubo);
 	}
 
-	_dispatch_skyvis_and_inject(world);
+	_dispatch_skyvis_and_inject(world, inject_dispatch);
+	if (fast_converge && inject_dispatch > 0u) {
+		world->sh_fast_converge_remaining--;
+	}
 
-	RD *rd = RD::get_singleton();
 	RID depth_tex = p_rb->get_depth_texture();
 	if (depth_tex.is_null() || p_normal_roughness.is_null()) {
 		return;
@@ -2443,6 +2579,7 @@ void VoxelRTGI::process_pre_opaque(const RenderDataRD *p_render_data, const Ref<
 		rb_vgi->prev_proj = proj;
 		rb_vgi->prev_sun_dir = sdir;
 		rb_vgi->prev_sun_scale = world->frame_params.sun_irradiance_scale;
+		rb_vgi->prev_sky_luma = cur_sky_luma;
 		rb_vgi->last_fg_tier = world->config.tier;
 		rb_vgi->last_fg_debug_mode = world->debug_mode;
 		rb_vgi->has_history = true;

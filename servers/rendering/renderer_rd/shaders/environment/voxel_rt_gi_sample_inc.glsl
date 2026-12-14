@@ -321,7 +321,9 @@ bool vgi_try_sample_indirect_irradiance(vec3 world_pos_m, vec3 world_normal, FVo
 		bool near_wall_or_indoor = (mask_l0 & (VGI_CELL_INDOOR | VGI_SPLIT_MASK | VGI_EDGE_NEG_X | VGI_EDGE_POS_X | VGI_EDGE_NEG_Z | VGI_EDGE_POS_Z | VGI_EDGE_NEG_Y | VGI_EDGE_POS_Y)) != 0u;
 		if (near_wall_or_indoor) {
 			if ((mask_l0 & VGI_CELL_INDOOR) != 0u) {
-				total = max(total, vec3(fp.min_indoor_ambient));
+				float sky_luma = dot(0.5 * (fp.sky_zenith_color + fp.sky_horizon_color), vec3(0.2126, 0.7152, 0.0722));
+				float eff_min_indoor = min(fp.min_indoor_ambient, max(0.0015, sky_luma * 0.22));
+				total = max(total, vec3(eff_min_indoor));
 			}
 			out_indirect = vgi_clamp_saturation(total, fp.indirect_saturation_limit);
 			return true;

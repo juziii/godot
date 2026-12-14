@@ -160,15 +160,20 @@ void main() {
 		FVoxelRtGiHit hit = vgi_trace_tlas(world_pos_m + vec3(0.0, 0.06, 0.0), refl_dir, 0.05, max_trace_t, gl_RayFlagsOpaqueEXT);
 		if (hit.hit) {
 			max_trace_t = hit.t;
-			vec3 e_direct = vec3(0.0);
-			if (fp.sun_dir.y > 0.0 && fp.sun_irradiance_scale > 0.0) {
-				float ndotl = max(0.0, dot(hit.normal, fp.sun_dir));
-				if (ndotl > 0.001 && vgi_trace_shadow(hit.pos_m + hit.normal * 0.04, fp.sun_dir, 0.02, 96.0)) {
-					e_direct += fp.sun_color * (ndotl * fp.sun_irradiance_scale);
+			if (!hit.double_sided && dot(hit.geo_normal, refl_dir) > 0.0) {
+				rt_refl = vec3(0.0);
+			} else {
+				vec3 hit_n = dot(refl_dir, hit.normal) < 0.0 ? hit.normal : -hit.normal;
+				vec3 e_direct = vec3(0.0);
+				if (fp.sun_dir.y > 0.0 && fp.sun_irradiance_scale > 0.0) {
+					float ndotl = max(0.0, dot(hit_n, fp.sun_dir));
+					if (ndotl > 0.001 && vgi_trace_shadow(hit.pos_m + hit_n * 0.04, fp.sun_dir, 0.02, 96.0)) {
+						e_direct += fp.sun_color * (ndotl * fp.sun_irradiance_scale);
+					}
 				}
+				vec3 l_indirect = vgi_sample_indirect_irradiance(hit.pos_m + hit_n * 0.06, hit_n, fp, push.split_lookup_mask);
+				rt_refl = hit.emissive + hit.albedo * (e_direct / VGI_PI + l_indirect);
 			}
-			vec3 e_indirect = vgi_sample_indirect_irradiance(hit.pos_m + hit.normal * 0.06, hit.normal, fp, push.split_lookup_mask);
-			rt_refl = hit.emissive + (hit.albedo / VGI_PI) * (e_direct + e_indirect);
 		}
 	}
 

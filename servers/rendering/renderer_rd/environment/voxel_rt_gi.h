@@ -275,6 +275,7 @@ public:
 		Projection prev_proj;
 		Vector3 prev_sun_dir = Vector3(0.0f, 1.0f, 0.0f);
 		float prev_sun_scale = -1.0f;
+		float prev_sky_luma = -1.0f;
 		bool has_history = false;
 		uint32_t history_ping = 0u;
 		uint32_t last_fg_tier = 0u;
@@ -403,6 +404,16 @@ private:
 		// Per-frame UBO.
 		RID frame_params_ubo;
 
+		// Lighting regime tracking for rapid SH convergence across dawn/dusk/time-jumps.
+		bool has_prev_world_lighting = false;
+		Vector3 prev_world_sun_dir = Vector3(0.0f, 1.0f, 0.0f);
+		Color prev_world_sun_color = Color(1.0f, 1.0f, 1.0f, 1.0f);
+		float prev_world_sun_scale = 0.0f;
+		float prev_world_sky_luma = 0.0f;
+		uint32_t prev_light_count = 0u;
+		float prev_light_energy_sum = 0.0f;
+		uint32_t sh_fast_converge_remaining = 0u;
+
 		// Exposed external texture wrappers / last known water reflection RD RID.
 		RID last_water_refl_rd;
 		RID last_debug_tex_rd;
@@ -420,7 +431,8 @@ private:
 	enum SkyvisVariant {
 		SKYVIS_VARIANT_TRACE = 0,
 		SKYVIS_VARIANT_CLEAR = 1,
-		SKYVIS_VARIANT_MAX = 2,
+		SKYVIS_VARIANT_CLEAR_SPLIT_SH = 2,
+		SKYVIS_VARIANT_MAX = 3,
 	};
 	VoxelRtGiSkyvisShaderRD skyvis_shader;
 	RID skyvis_version;
@@ -478,7 +490,7 @@ private:
 	void _rebuild_acceleration_structures(WorldState *p_world);
 	void _rebuild_light_grid(WorldState *p_world);
 	void _rebuild_active_and_skyvis_lists(WorldState *p_world);
-	void _dispatch_skyvis_and_inject(WorldState *p_world);
+	void _dispatch_skyvis_and_inject(WorldState *p_world, uint32_t p_inject_dispatch);
 	void _store_transform_mat4(const Transform3D &p_xform, float *r_out);
 	void _store_projection_mat4(const Projection &p_proj, float *r_out);
 

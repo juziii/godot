@@ -186,8 +186,9 @@ vec4 vgi_sh_basis(vec3 dir) {
 }
 
 vec3 vgi_eval_sh(vec4 sh_r, vec4 sh_g, vec4 sh_b, vec3 normal) {
-	// Ramamoorthi-style L0+L1 irradiance coefficients: A0=PI*0.282095=0.886227, A1=2*PI/3*0.488603=1.023327.
-	vec4 basis = vec4(0.8862269, 1.0233267 * normal.x, 1.0233267 * normal.y, 1.0233267 * normal.z);
+	// Cosine-weighted average incoming radiance (Ramamoorthi irradiance divided by PI):
+	// A0/PI = 0.28209479, A1/PI = (2/3)*0.48860251 = 0.32573501.
+	vec4 basis = vec4(0.28209479, 0.32573501 * normal.x, 0.32573501 * normal.y, 0.32573501 * normal.z);
 	return max(vec3(0.0), vec3(dot(sh_r, basis), dot(sh_g, basis), dot(sh_b, basis)));
 }
 
