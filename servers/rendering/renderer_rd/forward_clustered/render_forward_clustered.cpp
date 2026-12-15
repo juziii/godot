@@ -2942,6 +2942,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool using_sdfgi = false;
 	bool using_voxelgi = false;
 	bool using_voxel_rt_gi = false;
+	bool using_voxel_local_light_vis = false;
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
 	bool using_ssil = !is_reflection_probe && p_render_data->environment.is_valid() && environment_get_ssil_enabled(p_render_data->environment);
 	bool using_motion_pass = rb_data.is_valid() && using_upscaling;
@@ -2997,6 +2998,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 
 		using_voxel_rt_gi = !using_voxelgi && !using_sdfgi && !bDeferredRequested && voxel_rt_gi.is_active_for_viewport(p_render_data->viewport);
+		using_voxel_local_light_vis = !bDeferredRequested && voxel_rt_gi.is_local_light_vis_active_for_viewport(p_render_data->viewport);
 		if (using_voxel_rt_gi) {
 			using_ssil = false;
 		}
@@ -3367,11 +3369,18 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				scene_state.ubo.cluster_type_size,
 				scene_state.ubo.max_cluster_element_count_div_32);
 		base_specialization.voxel_rt_gi_ambient_only = 1;
-		base_specialization.voxel_rt_gi_local_light_vis = voxel_rt_gi.is_local_light_vis_enabled_for_viewport(p_render_data->viewport) ? 1 : 0;
 	} else {
 		base_specialization.voxel_rt_gi_ambient_only = 0;
-		base_specialization.voxel_rt_gi_local_light_vis = 0;
+		if (using_voxel_local_light_vis) {
+			RENDER_TIMESTAMP("VoxelRTGI LocalLightVis");
+			voxel_rt_gi.process_local_light_vis_only(
+					p_render_data,
+					light_storage,
+					light_storage->get_omni_light_count(),
+					light_storage->get_spot_light_count());
+		}
 	}
+	base_specialization.voxel_rt_gi_local_light_vis = using_voxel_local_light_vis ? 1 : 0;
 
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
@@ -5106,24 +5115,45 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		uniforms.push_back(u);
 	}
 #endif // MODULE_TEXTURE_STREAMING_ENABLED
+	const bool vgi_local_vis_active = p_render_data && voxel_rt_gi.is_local_light_vis_active_for_viewport(p_render_data->viewport);
 	{
 		RD::Uniform u;
 		u.binding = 39;
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-		RID vis_tex = (p_render_data && rb.is_valid() && voxel_rt_gi.is_active_for_viewport(p_render_data->viewport))
-				? voxel_rt_gi.viewport_get_local_light_vis_buffer(rb)
-				: RID();
-		u.append_id(vis_tex.is_valid() ? vis_tex : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_UINT));
+		RID occ_tex = vgi_local_vis_active
+				? voxel_rt_gi.viewport_get_light_occ_texture(p_render_data->viewport)
+				: voxel_rt_gi.get_default_mask_3d();
+		u.append_id(occ_tex.is_valid() ? occ_tex : voxel_rt_gi.get_default_mask_3d());
 		uniforms.push_back(u);
 	}
 	{
 		RD::Uniform u;
 		u.binding = 40;
 		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-		RID map_buf = (p_render_data && voxel_rt_gi.is_active_for_viewport(p_render_data->viewport))
+		RID map_buf = vgi_local_vis_active
 				? voxel_rt_gi.viewport_get_view_light_map_buffer(p_render_data->viewport)
 				: RID();
 		u.append_id(map_buf.is_valid() ? map_buf : scene_shader.default_vec4_xform_buffer);
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u;
+		u.binding = 41;
+		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		RID meta_buf = vgi_local_vis_active
+				? voxel_rt_gi.viewport_get_light_vis_meta_buffer(p_render_data->viewport)
+				: RID();
+		u.append_id(meta_buf.is_valid() ? meta_buf : scene_shader.default_vec4_xform_buffer);
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u;
+		u.binding = 42;
+		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		RID bits_buf = vgi_local_vis_active
+				? voxel_rt_gi.viewport_get_light_vis_bits_buffer(p_render_data->viewport)
+				: RID();
+		u.append_id(bits_buf.is_valid() ? bits_buf : scene_shader.default_vec4_xform_buffer);
 		uniforms.push_back(u);
 	}
 

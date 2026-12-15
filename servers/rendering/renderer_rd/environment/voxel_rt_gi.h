@@ -39,6 +39,7 @@
 #include <atomic>
 #include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
 #include "servers/rendering/renderer_rd/shaders/environment/voxel_rt_gi_inject.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/voxel_rt_gi_light_vis.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/voxel_rt_gi_resolve.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/voxel_rt_gi_screen_probe.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/voxel_rt_gi_skyvis.glsl.gen.h"
@@ -48,7 +49,6 @@
 
 #define RB_SCOPE_VOXEL_RT_GI SNAME("voxel_rt_gi")
 #define RB_SCOPE_VOXEL_RT_GI_FG SNAME("voxel_rt_gi_fg")
-#define RB_TEX_VGI_LOCAL_LIGHT_VIS SNAME("vgi_local_light_vis")
 #define RB_TEX_VGI_WATER_DEPTH SNAME("vgi_water_depth")
 #define RB_TEX_VGI_WATER_NR SNAME("vgi_water_nr")
 #define RB_TEX_VGI_WATER_REFL SNAME("vgi_water_refl")
@@ -104,6 +104,7 @@ public:
 		uint32_t staging_capacity = 65536;
 		bool water_reflection_enabled = true;
 		bool local_light_shadow_enabled = true;
+		bool local_light_shadow_soft_blend = true;
 		float water_reflection_intensity = 1.0f;
 		float indirect_saturation_limit = 1.35f;
 		float min_indoor_ambient = 0.01f;
@@ -246,12 +247,18 @@ public:
 		float sh_b[4];
 	};
 
+	struct alignas(16) GPULightVisMeta {
+		int32_t box_min[3];
+		uint32_t word_offset;
+		int32_t box_dims[3];
+		uint32_t flags;
+	};
+
 	class RenderBuffersVoxelRTGI : public RenderBufferCustomDataRD {
 		GDCLASS(RenderBuffersVoxelRTGI, RenderBufferCustomDataRD)
 
 	public:
 		Size2i half_size;
-		RID local_light_vis;
 		RID water_depth;
 		RID water_nr;
 		RID water_fb;
@@ -281,7 +288,7 @@ public:
 		uint32_t last_fg_tier = 0u;
 		uint32_t last_fg_debug_mode = 0u;
 
-		void ensure_allocated(RenderSceneBuffersRD *p_rb, bool p_need_local_light_vis, bool p_need_water, bool p_need_debug, bool p_need_final_gather, uint32_t p_sp_tile_size = 8u);
+		void ensure_allocated(RenderSceneBuffersRD *p_rb, bool p_need_water, bool p_need_debug, bool p_need_final_gather, uint32_t p_sp_tile_size = 8u);
 		void release_textures();
 
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override {}
@@ -306,6 +313,20 @@ private:
 		bool dirty_blas = true;
 	};
 
+	struct LightVisCacheEntry {
+		uint64_t light_rid_id = 0;
+		uint32_t cpu_light_index = 0u;
+		Vector3 position_m;
+		float radius_m = 0.0f;
+		int32_t box_min[3] = { 0, 0, 0 };
+		int32_t box_dims[3] = { 0, 0, 0 };
+		uint32_t word_offset = UINT32_MAX;
+		uint32_t word_count = 0u;
+		uint32_t flags = 0u;
+		bool dirty = true;
+		bool ever_baked = false;
+	};
+
 	struct WorldState {
 		Config config;
 		FrameParams frame_params;
@@ -314,6 +335,7 @@ private:
 		bool force_no_rt_fallback = false;
 
 		bool gpu_allocated = false;
+		bool light_vis_gpu_allocated = false;
 		bool tlas_valid = false;
 		bool tlas_dirty = true;
 		uint32_t frame_counter = 0;
@@ -419,6 +441,20 @@ private:
 		float light_grid_cell_size_m = 8.0f;
 		RID view_light_map_buffer;
 		uint32_t view_light_map_capacity = 0;
+		bool local_lights_upload_dirty = false;
+
+		// Conservative voxel local light visibility (RT-free).
+		RID light_occ_3d;
+		Vector<uint8_t> cpu_light_occ_masks_bytes;
+		bool light_occ_dirty = false;
+		bool has_explicit_light_occ = false;
+		RID light_vis_meta_buffer;
+		uint32_t light_vis_meta_capacity = 0;
+		RID light_vis_bits_buffer;
+		uint32_t light_vis_bits_capacity = 0;
+		LocalVector<LightVisCacheEntry> light_vis_cache;
+		HashMap<uint64_t, uint32_t> light_rid_to_vis_meta;
+		bool light_vis_layout_dirty = true;
 
 		// Per-frame UBO.
 		RID frame_params_ubo;
@@ -446,6 +482,8 @@ private:
 
 	std::atomic<bool> rt_supported{ false };
 	bool shaders_initialized = false;
+	bool light_vis_shader_initialized = false;
+	bool shared_defaults_initialized = false;
 
 	enum SkyvisVariant {
 		SKYVIS_VARIANT_TRACE = 0,
@@ -468,15 +506,18 @@ private:
 
 	enum ResolveVariant {
 		RESOLVE_VARIANT_AMBIENT = 0,
-		RESOLVE_VARIANT_LOCAL_LIGHT_VIS = 1,
-		RESOLVE_VARIANT_DEBUG_HIT = 2,
-		RESOLVE_VARIANT_TEMPORAL = 3,
-		RESOLVE_VARIANT_ATROUS = 4,
-		RESOLVE_VARIANT_MAX = 5,
+		RESOLVE_VARIANT_DEBUG_HIT = 1,
+		RESOLVE_VARIANT_TEMPORAL = 2,
+		RESOLVE_VARIANT_ATROUS = 3,
+		RESOLVE_VARIANT_MAX = 4,
 	};
 	VoxelRtGiResolveShaderRD resolve_shader;
 	RID resolve_version;
 	PipelineDeferredRD resolve_pipelines[RESOLVE_VARIANT_MAX];
+
+	VoxelRtGiLightVisShaderRD light_vis_shader;
+	RID light_vis_version;
+	PipelineDeferredRD light_vis_pipeline;
 
 	enum ScreenProbeVariant {
 		SP_VARIANT_PLACE_UNIFORM = 0,
@@ -497,19 +538,27 @@ private:
 	PipelineDeferredRD water_refl_pipeline;
 
 	RID default_storage_buffer;
+	RID default_mask_3d;
 	RID nearest_clamp_sampler;
 	RID linear_clamp_sampler;
 
+	void _ensure_shared_defaults();
+	void _ensure_light_vis_shader();
 	void _ensure_shaders();
+	void _release_world_rt_gi_resources(WorldState *p_world);
+	void _release_world_light_vis_resources(WorldState *p_world);
 	void _release_world_gpu_resources(WorldState *p_world);
 	void _free_proxy_entry(WorldState *p_world, ProxyEntry &p_entry);
 	PrimitiveAllocation _alloc_primitives(WorldState *p_world, uint32_t p_count, const PackedPrimitive *p_data);
 	void _free_primitives(WorldState *p_world, PrimitiveAllocation p_alloc);
+	void _ensure_world_light_vis_resources(WorldState *p_world);
 	void _ensure_world_gpu_resources(WorldState *p_world);
 	void _rebuild_acceleration_structures(WorldState *p_world);
+	void _upload_local_lights_buffer(WorldState *p_world);
 	void _rebuild_light_grid(WorldState *p_world);
 	void _rebuild_active_and_skyvis_lists(WorldState *p_world);
 	void _dispatch_skyvis_and_inject(WorldState *p_world, uint32_t p_inject_dispatch);
+	void _update_and_dispatch_local_light_vis(WorldState *p_world, LightStorage *p_light_storage, uint32_t p_omni_count, uint32_t p_spot_count);
 	void _store_transform_mat4(const Transform3D &p_xform, float *r_out);
 	void _store_projection_mat4(const Projection &p_proj, float *r_out);
 
@@ -545,17 +594,21 @@ public:
 	void world_set_emissive_palette(RID p_world, const PackedByteArray &p_rgba_f32_bytes);
 
 	bool is_active_for_viewport(RID p_viewport) const;
-	bool is_local_light_vis_enabled_for_viewport(RID p_viewport) const;
+	bool is_local_light_vis_active_for_viewport(RID p_viewport) const;
 	uint32_t get_water_prepass_layer_mask_for_viewport(RID p_viewport) const;
 
-	RID viewport_get_local_light_vis_buffer(const Ref<RenderSceneBuffersRD> &p_rb) const;
+	RID viewport_get_light_occ_texture(RID p_viewport) const;
 	RID viewport_get_view_light_map_buffer(RID p_viewport) const;
+	RID viewport_get_light_vis_meta_buffer(RID p_viewport) const;
+	RID viewport_get_light_vis_bits_buffer(RID p_viewport) const;
+	RID get_default_mask_3d() const { return default_mask_3d; }
 	RID viewport_get_water_prepass_fb(const Ref<RenderSceneBuffersRD> &p_rb);
 	RID viewport_get_water_reflection_rd_rid(RID p_viewport) const;
 	RID viewport_get_debug_rd_rid(RID p_viewport) const;
 	void viewport_release_render_buffers(RID p_viewport, const Ref<RenderSceneBuffersRD> &p_rb);
 
 	void process_pre_opaque(const RenderDataRD *p_render_data, const Ref<RenderSceneBuffersRD> &p_rb, RID p_normal_roughness, LightStorage *p_light_storage, uint32_t p_omni_count, uint32_t p_spot_count, uint32_t p_cluster_shift, uint32_t p_cluster_width, uint32_t p_cluster_type_size, uint32_t p_max_cluster_div32);
+	void process_local_light_vis_only(const RenderDataRD *p_render_data, LightStorage *p_light_storage, uint32_t p_omni_count, uint32_t p_spot_count);
 	void process_water_reflection(const RenderDataRD *p_render_data, const Ref<RenderSceneBuffersRD> &p_rb);
 
 	VoxelRTGI();

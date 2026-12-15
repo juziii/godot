@@ -258,6 +258,7 @@ void RendererCompositorRD::voxel_rt_gi_world_set_config_packed(RID p_world, cons
 	cfg.enabled = enabled_u != 0u;
 	cfg.water_reflection_enabled = (flags & 1u) != 0u;
 	cfg.local_light_shadow_enabled = (flags & 2u) != 0u;
+	cfg.local_light_shadow_soft_blend = (flags & 4u) == 0u;
 	gi->world_set_config(p_world, cfg);
 }
 
