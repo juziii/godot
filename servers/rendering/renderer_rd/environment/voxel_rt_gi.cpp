@@ -122,6 +122,67 @@ _FORCE_INLINE_ uint32_t _vgi_next_pow2(uint32_t v) {
 	return v + 1u;
 }
 
+void _vgi_build_wrap_lut(int32_t p_anchor, int32_t p_dim, LocalVector<int32_t> &r_lut) {
+	r_lut.resize(uint32_t(p_dim));
+	int32_t cur = p_anchor % p_dim;
+	if (cur < 0) {
+		cur += p_dim;
+	}
+	for (int32_t i = 0; i < p_dim; i++) {
+		r_lut[uint32_t(i)] = cur;
+		cur++;
+		if (cur == p_dim) {
+			cur = 0;
+		}
+	}
+}
+
+void _vgi_split_wrapped_axis_intervals(int32_t p_rel0, int32_t p_span, int32_t p_dim, int32_t p_pad_neg, int32_t p_pad_pos, int32_t (&r_min)[2], int32_t (&r_max)[2], int32_t &r_count) {
+	r_count = 0;
+	if (p_span <= 0 || p_dim <= 0) {
+		return;
+	}
+	if (p_span >= p_dim) {
+		r_min[0] = 0;
+		r_max[0] = p_dim;
+		r_count = 1;
+		return;
+	}
+	int32_t m0 = p_rel0 % p_dim;
+	if (m0 < 0) {
+		m0 += p_dim;
+	}
+	int32_t m1 = m0 + p_span;
+	if (m1 <= p_dim) {
+		int32_t a = MAX(0, m0 - p_pad_neg);
+		int32_t b = MIN(p_dim, m1 + p_pad_pos);
+		if (a < b) {
+			r_min[0] = a;
+			r_max[0] = b;
+			r_count = 1;
+		}
+		return;
+	}
+	int32_t tail_a = MAX(0, m0 - p_pad_neg);
+	int32_t head_b = MIN(p_dim, (m1 - p_dim) + p_pad_pos);
+	if (head_b >= tail_a) {
+		r_min[0] = 0;
+		r_max[0] = p_dim;
+		r_count = 1;
+		return;
+	}
+	if (tail_a < p_dim) {
+		r_min[r_count] = tail_a;
+		r_max[r_count] = p_dim;
+		r_count++;
+	}
+	if (head_b > 0) {
+		r_min[r_count] = 0;
+		r_max[r_count] = head_b;
+		r_count++;
+	}
+}
+
 template <typename T>
 void _vgi_ensure_storage_buffer(RID &r_buf, uint32_t &r_capacity, uint32_t p_needed, bool p_enable_as_flags = false) {
 	if (p_needed <= r_capacity && r_buf.is_valid()) {
@@ -637,12 +698,26 @@ void VoxelRTGI::_release_world_gpu_resources(WorldState *p_world) {
 		_vgi_free_rid(p_world->sh_r_3d[i]);
 		_vgi_free_rid(p_world->sh_g_3d[i]);
 		_vgi_free_rid(p_world->sh_b_3d[i]);
-		p_world->cpu_edge_masks_bytes[i].clear();
+		p_world->cpu_edge_masks[i].clear();
+		p_world->edge_mask_upload_bytes[i].clear();
 		p_world->cpu_texel_world_key[i].clear();
 		p_world->cpu_skyvis_queued[i].clear();
 		p_world->skyvis_pending_items[i].clear();
+		p_world->dirty_active_boxes[i].clear();
+		for (uint32_t b = 0; b < WorldState::ACTIVE_STRAT_BUCKETS; b++) {
+			p_world->active_buckets[i][b].clear();
+		}
+		p_world->cpu_active_slot[i].clear();
+		p_world->split_active_slot[i].clear();
+		p_world->active_lut_x[i].clear();
+		p_world->active_lut_y[i].clear();
+		p_world->active_lut_z[i].clear();
+		p_world->active_lut_valid[i] = false;
 		p_world->edge_mask_dirty[i] = false;
+		p_world->active_lists_full_rebuild[i] = false;
 	}
+	p_world->active_items_scratch.clear();
+	p_world->active_buffer_upload_dirty = false;
 	p_world->clear_cells_pending.clear();
 	_vgi_free_rid(p_world->clear_work_buffer);
 	p_world->clear_work_capacity = 0;
@@ -694,7 +769,9 @@ void VoxelRTGI::_release_world_gpu_resources(WorldState *p_world) {
 	p_world->sh_fast_converge_remaining = 0u;
 	p_world->tlas_valid = false;
 	p_world->tlas_dirty = false;
-	p_world->active_lists_dirty = false;
+	p_world->active_lists_full_rebuild[0] = false;
+	p_world->active_lists_full_rebuild[1] = false;
+	p_world->active_buffer_upload_dirty = false;
 	p_world->split_tables_dirty = false;
 	p_world->light_grid_dirty = false;
 	p_world->gpu_allocated = false;
@@ -714,13 +791,24 @@ void VoxelRTGI::_ensure_world_gpu_resources(WorldState *p_world) {
 	for (int lvl = 0; lvl < 2; lvl++) {
 		ERR_FAIL_COND(dims[lvl].x <= 0 || dims[lvl].y <= 0 || dims[lvl].z <= 0);
 		const uint64_t total_cells = uint64_t(dims[lvl].x) * uint64_t(dims[lvl].y) * uint64_t(dims[lvl].z);
-		p_world->cpu_edge_masks_bytes[lvl].resize(int64_t(total_cells * sizeof(uint16_t)));
-		memset(p_world->cpu_edge_masks_bytes[lvl].ptrw(), 0, p_world->cpu_edge_masks_bytes[lvl].size());
+		p_world->cpu_edge_masks[lvl].resize(uint32_t(total_cells));
+		memset(p_world->cpu_edge_masks[lvl].ptr(), 0, size_t(total_cells) * sizeof(uint16_t));
+		p_world->edge_mask_upload_bytes[lvl].resize(int64_t(total_cells * sizeof(uint16_t)));
+		memset(p_world->edge_mask_upload_bytes[lvl].ptrw(), 0, p_world->edge_mask_upload_bytes[lvl].size());
+		p_world->cpu_active_slot[lvl].resize(uint32_t(total_cells));
+		memset(p_world->cpu_active_slot[lvl].ptr(), 0xFF, size_t(total_cells) * sizeof(uint32_t));
+		p_world->split_active_slot[lvl].clear();
+		p_world->dirty_active_boxes[lvl].clear();
+		for (uint32_t b = 0; b < WorldState::ACTIVE_STRAT_BUCKETS; b++) {
+			p_world->active_buckets[lvl][b].clear();
+		}
+		p_world->active_lut_valid[lvl] = false;
 		p_world->cpu_texel_world_key[lvl].resize(int64_t(total_cells));
 		memset(p_world->cpu_texel_world_key[lvl].ptrw(), 0, size_t(total_cells) * sizeof(uint32_t));
 		p_world->cpu_skyvis_queued[lvl].resize(int64_t(total_cells));
 		memset(p_world->cpu_skyvis_queued[lvl].ptrw(), 0, size_t(total_cells));
 		p_world->edge_mask_dirty[lvl] = true;
+		p_world->active_lists_full_rebuild[lvl] = true;
 
 		RD::TextureFormat tf_mask;
 		tf_mask.texture_type = RD::TEXTURE_TYPE_3D;
@@ -822,7 +910,9 @@ void VoxelRTGI::_ensure_world_gpu_resources(WorldState *p_world) {
 
 	p_world->gpu_allocated = true;
 	p_world->tlas_dirty = true;
-	p_world->active_lists_dirty = true;
+	p_world->active_lists_full_rebuild[0] = true;
+	p_world->active_lists_full_rebuild[1] = true;
+	p_world->active_buffer_upload_dirty = true;
 	p_world->split_tables_dirty = true;
 	p_world->light_grid_dirty = true;
 }
@@ -1054,7 +1144,10 @@ void VoxelRTGI::_rebuild_active_and_skyvis_lists(WorldState *p_world) {
 		p_world->split_tables_dirty = false;
 	}
 
-	if (!p_world->active_lists_dirty) {
+	const bool needs_work = p_world->active_lists_full_rebuild[0] || p_world->active_lists_full_rebuild[1] ||
+			!p_world->dirty_active_boxes[0].is_empty() || !p_world->dirty_active_boxes[1].is_empty() ||
+			p_world->active_buffer_upload_dirty;
+	if (!needs_work) {
 		return;
 	}
 
@@ -1064,19 +1157,31 @@ void VoxelRTGI::_rebuild_active_and_skyvis_lists(WorldState *p_world) {
 		_vgi_anchor_cell(p_world->frame_params.anchor_l1_m, p_world->config.l1_cell_size_m)
 	};
 
-	LocalVector<uint64_t> active_items;
-	active_items.reserve(16384);
-
-	static constexpr uint32_t STRAT_BUCKETS = 16u;
-	LocalVector<uint64_t> buckets[STRAT_BUCKETS];
-
 	for (uint32_t lvl = 0; lvl < 2u; lvl++) {
-		for (uint32_t b = 0; b < STRAT_BUCKETS; b++) {
-			buckets[b].clear();
+		const bool do_full = p_world->active_lists_full_rebuild[lvl];
+		if (!do_full && p_world->dirty_active_boxes[lvl].is_empty()) {
+			continue;
 		}
-		const uint16_t *masks = reinterpret_cast<const uint16_t *>(p_world->cpu_edge_masks_bytes[lvl].ptr());
+
+		const uint16_t *masks = p_world->cpu_edge_masks[lvl].ptr();
 		const Vector3i d = dims[lvl];
 		const Vector3i ac = anchor_cells[lvl];
+		if (!p_world->active_lut_valid[lvl] || p_world->active_lut_anchor[lvl] != ac ||
+				p_world->active_lut_x[lvl].size() != uint32_t(d.x) ||
+				p_world->active_lut_y[lvl].size() != uint32_t(d.y) ||
+				p_world->active_lut_z[lvl].size() != uint32_t(d.z)) {
+			_vgi_build_wrap_lut(ac.x, d.x, p_world->active_lut_x[lvl]);
+			_vgi_build_wrap_lut(ac.y, d.y, p_world->active_lut_y[lvl]);
+			_vgi_build_wrap_lut(ac.z, d.z, p_world->active_lut_z[lvl]);
+			p_world->active_lut_anchor[lvl] = ac;
+			p_world->active_lut_valid[lvl] = true;
+		}
+		const int32_t *lut_x = p_world->active_lut_x[lvl].ptr();
+		const int32_t *lut_y = p_world->active_lut_y[lvl].ptr();
+		const int32_t *lut_z = p_world->active_lut_z[lvl].ptr();
+		const uint64_t stride_y = uint64_t(d.x);
+		const uint64_t stride_z = uint64_t(d.y) * stride_y;
+
 		const uint16_t near_surface_bits = VGI_CELL_SOLID_BIT | VGI_EDGE_ALL_BITS | VGI_CELL_INDOOR_BIT | VGI_SPLIT_MASK_BITS;
 		const uint16_t self_surface_bits = VGI_EDGE_ALL_BITS | VGI_CELL_INDOOR_BIT | VGI_SPLIT_MASK_BITS;
 		const uint16_t floor_below_bits = VGI_CELL_SOLID_BIT | VGI_EDGE_Y_BITS | VGI_CELL_INDOOR_BIT;
@@ -1085,86 +1190,204 @@ void VoxelRTGI::_rebuild_active_and_skyvis_lists(WorldState *p_world) {
 			if (p_x < 0 || p_x >= d.x || p_y < 0 || p_y >= d.y || p_z < 0 || p_z >= d.z) {
 				return 0u;
 			}
-			const Vector3i ntc = _vgi_world_to_texel(ac + Vector3i(p_x, p_y, p_z), d);
-			return masks[_vgi_cell_flat_index(ntc, d)];
+			const uint64_t flat = uint64_t(lut_z[p_z]) * stride_z + uint64_t(lut_y[p_y]) * stride_y + uint64_t(lut_x[p_x]);
+			return masks[flat];
 		};
 
-		for (int32_t z = 0; z < d.z; z++) {
-			for (int32_t y = 0; y < d.y; y++) {
-				for (int32_t x = 0; x < d.x; x++) {
-					const Vector3i lc(x, y, z);
-					const Vector3i wc = ac + lc;
-					const Vector3i tc = _vgi_world_to_texel(wc, d);
-					const uint16_t m = masks[_vgi_cell_flat_index(tc, d)];
-					if ((m & VGI_CELL_VALID_BIT) == 0u || (m & VGI_CELL_SOLID_BIT) != 0u) {
-						continue;
-					}
+		auto eval_cell_keep = [&](int32_t p_x, int32_t p_y, int32_t p_z, uint16_t p_m) -> bool {
+			if ((p_m & VGI_CELL_VALID_BIT) == 0u || (p_m & VGI_CELL_SOLID_BIT) != 0u) {
+				return false;
+			}
+			// Prune high-altitude empty sky cells: keep only cells adjacent to surfaces/walls/indoors/floors.
+			if ((p_m & self_surface_bits) != 0u) {
+				return true;
+			}
+			const uint16_t nb[6] = {
+				fetch_valid_mask(p_x - 1, p_y, p_z),
+				fetch_valid_mask(p_x + 1, p_y, p_z),
+				fetch_valid_mask(p_x, p_y - 1, p_z),
+				fetch_valid_mask(p_x, p_y + 1, p_z),
+				fetch_valid_mask(p_x, p_y, p_z - 1),
+				fetch_valid_mask(p_x, p_y, p_z + 1),
+			};
+			for (int a = 0; a < 6; a++) {
+				if ((nb[a] & VGI_CELL_VALID_BIT) != 0u && (nb[a] & near_surface_bits) != 0u) {
+					return true;
+				}
+			}
+			for (int32_t dy = 2; dy <= 3; dy++) {
+				const uint16_t bm = fetch_valid_mask(p_x, p_y - dy, p_z);
+				if ((bm & VGI_CELL_VALID_BIT) != 0u && (bm & floor_below_bits) != 0u) {
+					return true;
+				}
+			}
+			return false;
+		};
 
-					// Prune high-altitude empty sky cells: keep only cells adjacent to surfaces/walls/indoors/floors.
-					bool keep = (m & self_surface_bits) != 0u;
-					if (!keep) {
-						const uint16_t nb[6] = {
-							fetch_valid_mask(x - 1, y, z),
-							fetch_valid_mask(x + 1, y, z),
-							fetch_valid_mask(x, y - 1, z),
-							fetch_valid_mask(x, y + 1, z),
-							fetch_valid_mask(x, y, z - 1),
-							fetch_valid_mask(x, y, z + 1),
-						};
-						for (int a = 0; a < 6; a++) {
-							if ((nb[a] & VGI_CELL_VALID_BIT) != 0u && (nb[a] & near_surface_bits) != 0u) {
-								keep = true;
-								break;
+		uint32_t *active_slots = p_world->cpu_active_slot[lvl].ptr();
+		if (do_full) {
+			for (uint32_t b = 0; b < WorldState::ACTIVE_STRAT_BUCKETS; b++) {
+				p_world->active_buckets[lvl][b].clear();
+			}
+			memset(active_slots, 0xFF, size_t(p_world->cpu_active_slot[lvl].size()) * sizeof(uint32_t));
+			p_world->split_active_slot[lvl].clear();
+			p_world->dirty_active_boxes[lvl].clear();
+
+			for (int32_t z = 0; z < d.z; z++) {
+				const uint64_t z_off = uint64_t(lut_z[z]) * stride_z;
+				const uint32_t z_bucket = uint32_t(z & 3) << 2u;
+				for (int32_t y = 0; y < d.y; y++) {
+					const uint64_t yz_off = z_off + uint64_t(lut_y[y]) * stride_y;
+					for (int32_t x = 0; x < d.x; x++) {
+						const uint64_t flat = yz_off + uint64_t(lut_x[x]);
+						const uint16_t m = masks[flat];
+						if (!eval_cell_keep(x, y, z, m)) {
+							continue;
+						}
+						// Stratify into 16 interleaved XZ spatial buckets so partial-budget updates sample the whole domain uniformly.
+						const uint32_t bucket_idx = uint32_t(x & 3) | z_bucket;
+						LocalVector<uint64_t> &bucket = p_world->active_buckets[lvl][bucket_idx];
+						const Vector3i lc(x, y, z);
+						const uint32_t p0 = _vgi_pack_logical_work_item(lc, lvl, 0u);
+						active_slots[flat] = bucket.size();
+						bucket.push_back(uint64_t(p0) | (uint64_t(UINT32_MAX) << 32));
+						if ((m & VGI_SPLIT_MASK_BITS) != 0u) {
+							const uint32_t key = _vgi_pack_split_key(ac + lc, lvl);
+							const uint32_t *slot_ptr = p_world->split_key_to_slot.getptr(key);
+							if (slot_ptr != nullptr) {
+								const uint32_t p1 = _vgi_pack_logical_work_item(lc, lvl, 1u);
+								p_world->split_active_slot[lvl].insert(flat, bucket.size());
+								bucket.push_back(uint64_t(p1) | (uint64_t(*slot_ptr) << 32));
 							}
 						}
 					}
-					if (!keep) {
-						for (int32_t dy = 2; dy <= 3; dy++) {
-							const uint16_t bm = fetch_valid_mask(x, y - dy, z);
-							if ((bm & VGI_CELL_VALID_BIT) != 0u && (bm & floor_below_bits) != 0u) {
-								keep = true;
-								break;
-							}
-						}
-					}
-					if (!keep) {
-						continue;
-					}
+				}
+			}
 
-					// Stratify into 16 interleaved XZ spatial buckets so partial-budget updates sample the whole domain uniformly.
-					const uint32_t bucket_idx = uint32_t(x & 3) | (uint32_t(z & 3) << 2u);
-					const uint32_t p0 = _vgi_pack_logical_work_item(lc, lvl, 0u);
-					buckets[bucket_idx].push_back(uint64_t(p0) | (uint64_t(UINT32_MAX) << 32));
-					if ((m & VGI_SPLIT_MASK_BITS) != 0u) {
-						const uint32_t key = _vgi_pack_split_key(wc, lvl);
-						const uint32_t *slot_ptr = p_world->split_key_to_slot.getptr(key);
-						if (slot_ptr != nullptr) {
+			p_world->active_lists_full_rebuild[lvl] = false;
+			p_world->active_buffer_upload_dirty = true;
+			continue;
+		}
+
+		auto swap_remove_from_bucket = [&](LocalVector<uint64_t> &r_bucket, uint32_t p_pos) {
+			const uint32_t last = r_bucket.size() - 1u;
+			if (p_pos != last) {
+				const uint64_t moved = r_bucket[last];
+				r_bucket[p_pos] = moved;
+				const uint32_t mp = uint32_t(moved & 0xFFFFFFFFu);
+				const int32_t mx = int32_t(mp & 0x3FFu);
+				const int32_t my = int32_t((mp >> 10u) & 0x3FFu);
+				const int32_t mz = int32_t((mp >> 20u) & 0x3FFu);
+				const uint32_t msub = (mp >> 31u) & 1u;
+				const uint64_t mflat = uint64_t(lut_z[mz]) * stride_z + uint64_t(lut_y[my]) * stride_y + uint64_t(lut_x[mx]);
+				if (msub == 0u) {
+					active_slots[mflat] = p_pos;
+				} else {
+					p_world->split_active_slot[lvl].insert(mflat, p_pos);
+				}
+			}
+			r_bucket.resize(last);
+		};
+
+		for (uint32_t bi = 0; bi < p_world->dirty_active_boxes[lvl].size(); bi++) {
+			const WorldState::ActiveDirtyBox &box = p_world->dirty_active_boxes[lvl][bi];
+			const int32_t x0 = MAX(0, box.min_cell.x);
+			const int32_t y0 = MAX(0, box.min_cell.y);
+			const int32_t z0 = MAX(0, box.min_cell.z);
+			const int32_t x1 = MIN(d.x, box.max_cell_excl.x);
+			const int32_t y1 = MIN(d.y, box.max_cell_excl.y);
+			const int32_t z1 = MIN(d.z, box.max_cell_excl.z);
+			for (int32_t z = z0; z < z1; z++) {
+				const uint64_t z_off = uint64_t(lut_z[z]) * stride_z;
+				const uint32_t z_bucket = uint32_t(z & 3) << 2u;
+				for (int32_t y = y0; y < y1; y++) {
+					const uint64_t yz_off = z_off + uint64_t(lut_y[y]) * stride_y;
+					for (int32_t x = x0; x < x1; x++) {
+						const uint64_t flat = yz_off + uint64_t(lut_x[x]);
+						const uint16_t m = masks[flat];
+						const bool keep = eval_cell_keep(x, y, z, m);
+						const uint32_t bucket_idx = uint32_t(x & 3) | z_bucket;
+						LocalVector<uint64_t> &bucket = p_world->active_buckets[lvl][bucket_idx];
+						const Vector3i lc(x, y, z);
+
+						const uint32_t cur_p0_slot = active_slots[flat];
+						if (keep) {
+							if (cur_p0_slot == UINT32_MAX) {
+								const uint32_t p0 = _vgi_pack_logical_work_item(lc, lvl, 0u);
+								active_slots[flat] = bucket.size();
+								bucket.push_back(uint64_t(p0) | (uint64_t(UINT32_MAX) << 32));
+								p_world->active_buffer_upload_dirty = true;
+							}
+						} else if (cur_p0_slot != UINT32_MAX) {
+							swap_remove_from_bucket(bucket, cur_p0_slot);
+							active_slots[flat] = UINT32_MAX;
+							p_world->active_buffer_upload_dirty = true;
+						}
+
+						const uint32_t *split_slot_ptr = nullptr;
+						if (keep && (m & VGI_SPLIT_MASK_BITS) != 0u) {
+							split_slot_ptr = p_world->split_key_to_slot.getptr(_vgi_pack_split_key(ac + lc, lvl));
+						}
+						uint32_t *cur_p1_slot_ptr = p_world->split_active_slot[lvl].getptr(flat);
+						if (split_slot_ptr != nullptr) {
 							const uint32_t p1 = _vgi_pack_logical_work_item(lc, lvl, 1u);
-							buckets[bucket_idx].push_back(uint64_t(p1) | (uint64_t(*slot_ptr) << 32));
+							const uint64_t desired_p1 = uint64_t(p1) | (uint64_t(*split_slot_ptr) << 32);
+							if (cur_p1_slot_ptr == nullptr) {
+								p_world->split_active_slot[lvl].insert(flat, bucket.size());
+								bucket.push_back(desired_p1);
+								p_world->active_buffer_upload_dirty = true;
+							} else if (bucket[*cur_p1_slot_ptr] != desired_p1) {
+								bucket[*cur_p1_slot_ptr] = desired_p1;
+								p_world->active_buffer_upload_dirty = true;
+							}
+						} else if (cur_p1_slot_ptr != nullptr) {
+							const uint32_t p1_slot = *cur_p1_slot_ptr;
+							p_world->split_active_slot[lvl].erase(flat);
+							swap_remove_from_bucket(bucket, p1_slot);
+							p_world->active_buffer_upload_dirty = true;
 						}
 					}
 				}
 			}
 		}
+		p_world->dirty_active_boxes[lvl].clear();
+	}
 
-		for (uint32_t b = 0; b < STRAT_BUCKETS; b++) {
-			for (uint32_t i = 0; i < buckets[b].size(); i++) {
-				active_items.push_back(buckets[b][i]);
+	if (!p_world->active_buffer_upload_dirty) {
+		return;
+	}
+
+	uint32_t total_count = 0u;
+	for (uint32_t lvl = 0; lvl < 2u; lvl++) {
+		for (uint32_t b = 0; b < WorldState::ACTIVE_STRAT_BUCKETS; b++) {
+			total_count += p_world->active_buckets[lvl][b].size();
+		}
+	}
+
+	p_world->active_cell_count = total_count;
+	if (total_count > 0u) {
+		p_world->active_items_scratch.resize(total_count);
+		uint64_t *dst = p_world->active_items_scratch.ptr();
+		uint32_t write_pos = 0u;
+		for (uint32_t lvl = 0; lvl < 2u; lvl++) {
+			for (uint32_t b = 0; b < WorldState::ACTIVE_STRAT_BUCKETS; b++) {
+				const LocalVector<uint64_t> &bucket = p_world->active_buckets[lvl][b];
+				const uint32_t cnt = bucket.size();
+				if (cnt > 0u) {
+					memcpy(dst + write_pos, bucket.ptr(), size_t(cnt) * sizeof(uint64_t));
+					write_pos += cnt;
+				}
 			}
 		}
-	}
-
-	p_world->active_cell_count = active_items.size();
-	if (p_world->active_cell_count > 0) {
-		_vgi_ensure_storage_buffer<uint64_t>(p_world->active_cell_buffer, p_world->active_cell_capacity, p_world->active_cell_count);
-		RD::get_singleton()->buffer_update(p_world->active_cell_buffer, 0, p_world->active_cell_count * uint32_t(sizeof(uint64_t)), active_items.ptr());
-		if (p_world->inject_cursor >= p_world->active_cell_count) {
-			p_world->inject_cursor = 0;
+		_vgi_ensure_storage_buffer<uint64_t>(p_world->active_cell_buffer, p_world->active_cell_capacity, total_count);
+		RD::get_singleton()->buffer_update(p_world->active_cell_buffer, 0, total_count * uint32_t(sizeof(uint64_t)), p_world->active_items_scratch.ptr());
+		if (p_world->inject_cursor >= total_count) {
+			p_world->inject_cursor = 0u;
 		}
 	} else {
-		p_world->inject_cursor = 0;
+		p_world->inject_cursor = 0u;
 	}
-	p_world->active_lists_dirty = false;
+	p_world->active_buffer_upload_dirty = false;
 }
 
 void VoxelRTGI::_dispatch_skyvis_and_inject(WorldState *p_world, uint32_t p_inject_dispatch) {
@@ -1177,7 +1400,12 @@ void VoxelRTGI::_dispatch_skyvis_and_inject(WorldState *p_world, uint32_t p_inje
 	// 1. Always upload coalesced dirty edge masks if modified since last frame.
 	for (int lvl = 0; lvl < 2; lvl++) {
 		if (p_world->edge_mask_dirty[lvl]) {
-			rd->texture_update(p_world->edge_mask_3d[lvl], 0, p_world->cpu_edge_masks_bytes[lvl]);
+			const uint32_t byte_count = p_world->cpu_edge_masks[lvl].size() * uint32_t(sizeof(uint16_t));
+			if (p_world->edge_mask_upload_bytes[lvl].size() != int64_t(byte_count)) {
+				p_world->edge_mask_upload_bytes[lvl].resize(int64_t(byte_count));
+			}
+			memcpy(p_world->edge_mask_upload_bytes[lvl].ptrw(), p_world->cpu_edge_masks[lvl].ptr(), byte_count);
+			rd->texture_update(p_world->edge_mask_3d[lvl], 0, p_world->edge_mask_upload_bytes[lvl]);
 			p_world->edge_mask_dirty[lvl] = false;
 		}
 	}
@@ -1452,9 +1680,10 @@ void VoxelRTGI::world_set_frame_params(RID p_world, const FrameParams &p_params)
 	world->frame_params = p_params;
 	if (l1_anchor_changed) {
 		world->light_grid_dirty = true;
+		world->active_lists_full_rebuild[1] = true;
 	}
-	if (l0_anchor_changed || l1_anchor_changed) {
-		world->active_lists_dirty = true;
+	if (l0_anchor_changed) {
+		world->active_lists_full_rebuild[0] = true;
 	}
 }
 
@@ -1667,11 +1896,13 @@ void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Ve
 	const Vector3i anchor_cell = p_level == 0u
 			? _vgi_anchor_cell(world->frame_params.anchor_l0_m, world->config.l0_cell_size_m)
 			: _vgi_anchor_cell(world->frame_params.anchor_l1_m, world->config.l1_cell_size_m);
-	uint16_t *dst_masks = reinterpret_cast<uint16_t *>(world->cpu_edge_masks_bytes[p_level].ptrw());
+	uint16_t *dst_masks = world->cpu_edge_masks[p_level].ptr();
 	uint32_t *world_keys = world->cpu_texel_world_key[p_level].ptrw();
 	uint8_t *queued = world->cpu_skyvis_queued[p_level].ptrw();
 	const uint16_t *src_masks = p_clear_box_only ? nullptr : reinterpret_cast<const uint16_t *>(p_masks_u16_bytes.ptr());
 	const uint32_t split_cap = MAX(256u, world->config.split_pool_capacity);
+	bool any_mask_changed = false;
+	bool any_active_relevant_changed = false;
 
 	uint64_t src_idx = 0;
 	for (int32_t dz = 0; dz < p_box_size.z; dz++) {
@@ -1682,7 +1913,6 @@ void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Ve
 				const uint64_t flat = _vgi_cell_flat_index(tc, dims);
 				const uint16_t old_mask = dst_masks[flat];
 				uint16_t new_mask = p_clear_box_only ? 0u : src_masks[src_idx];
-				dst_masks[flat] = new_mask;
 
 				const uint32_t wc_key = p_clear_box_only
 						? 0u
@@ -1703,6 +1933,7 @@ void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Ve
 				const bool needs_split = is_valid_air && ((new_mask & VGI_SPLIT_MASK_BITS) != 0u);
 				uint32_t *existing_slot = world->split_key_to_slot.getptr(key);
 				uint32_t assigned_slot = existing_slot != nullptr ? *existing_slot : UINT32_MAX;
+				bool split_slot_changed = false;
 				if (needs_split) {
 					if (existing_slot == nullptr) {
 						uint32_t slot = UINT32_MAX;
@@ -1716,6 +1947,7 @@ void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Ve
 							world->split_key_to_slot.insert(key, slot);
 							world->split_tables_dirty = true;
 							assigned_slot = slot;
+							split_slot_changed = true;
 						}
 					}
 				} else if (existing_slot != nullptr) {
@@ -1723,12 +1955,14 @@ void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Ve
 					world->split_key_to_slot.erase(key);
 					world->split_tables_dirty = true;
 					assigned_slot = UINT32_MAX;
+					split_slot_changed = true;
 				}
 
+				uint16_t final_mask = new_mask;
 				if (is_valid_air) {
 					// Boost fast ticks so newly streamed or modified air cells converge immediately in inject pass,
 					// and queue sky visibility tracing right after masks arrive instead of racing ahead of upload.
-					dst_masks[flat] = (new_mask & ~VGI_FAST_TICKS_MASK) | (7u << VGI_FAST_TICKS_SHIFT);
+					final_mask = (new_mask & ~VGI_FAST_TICKS_MASK) | (7u << VGI_FAST_TICKS_SHIFT);
 					const Vector3i lc = wc - anchor_cell;
 					if (lc.x >= 0 && lc.x < dims.x && lc.y >= 0 && lc.y < dims.y && lc.z >= 0 && lc.z < dims.z && queued[flat] == 0u) {
 						queued[flat] = 1u;
@@ -1740,12 +1974,21 @@ void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Ve
 						}
 					}
 				}
+				dst_masks[flat] = final_mask;
+
+				if (final_mask != old_mask || wrapped_or_solids_flipped) {
+					any_mask_changed = true;
+				}
+				if ((old_mask & ~VGI_FAST_TICKS_MASK) != (new_mask & ~VGI_FAST_TICKS_MASK) || wrapped_or_solids_flipped || split_slot_changed) {
+					any_active_relevant_changed = true;
+				}
 			}
 		}
 	}
 	world->skyvis_pending_count = world->skyvis_pending_items[0].size() + world->skyvis_pending_items[1].size();
 
 	// Optional explicit split keys list (if caller provides extra keys).
+	bool extra_split_added = false;
 	if (!p_split_keys_bytes.is_empty() && (p_split_keys_bytes.size() % 4) == 0) {
 		const uint32_t *keys = reinterpret_cast<const uint32_t *>(p_split_keys_bytes.ptr());
 		const uint32_t kcount = uint32_t(p_split_keys_bytes.size() / 4);
@@ -1761,13 +2004,39 @@ void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Ve
 				if (slot < split_cap) {
 					world->split_key_to_slot.insert(keys[k], slot);
 					world->split_tables_dirty = true;
+					extra_split_added = true;
 				}
 			}
 		}
 	}
 
-	world->edge_mask_dirty[p_level] = true;
-	world->active_lists_dirty = true;
+	if (any_mask_changed) {
+		world->edge_mask_dirty[p_level] = true;
+	}
+	if (extra_split_added) {
+		world->active_lists_full_rebuild[p_level] = true;
+		world->dirty_active_boxes[p_level].clear();
+	} else if (any_active_relevant_changed && !world->active_lists_full_rebuild[p_level]) {
+		int32_t rx0[2], rx1[2], ry0[2], ry1[2], rz0[2], rz1[2];
+		int32_t cx = 0, cy = 0, cz = 0;
+		_vgi_split_wrapped_axis_intervals(p_box_min.x - anchor_cell.x, p_box_size.x, dims.x, 1, 1, rx0, rx1, cx);
+		_vgi_split_wrapped_axis_intervals(p_box_min.y - anchor_cell.y, p_box_size.y, dims.y, 1, 3, ry0, ry1, cy);
+		_vgi_split_wrapped_axis_intervals(p_box_min.z - anchor_cell.z, p_box_size.z, dims.z, 1, 1, rz0, rz1, cz);
+		for (int32_t iz = 0; iz < cz; iz++) {
+			for (int32_t iy = 0; iy < cy; iy++) {
+				for (int32_t ix = 0; ix < cx; ix++) {
+					WorldState::ActiveDirtyBox db;
+					db.min_cell = Vector3i(rx0[ix], ry0[iy], rz0[iz]);
+					db.max_cell_excl = Vector3i(rx1[ix], ry1[iy], rz1[iz]);
+					world->dirty_active_boxes[p_level].push_back(db);
+				}
+			}
+		}
+		if (world->dirty_active_boxes[p_level].size() > 64u) {
+			world->active_lists_full_rebuild[p_level] = true;
+			world->dirty_active_boxes[p_level].clear();
+		}
+	}
 }
 
 void VoxelRTGI::world_push_invalidation_boxes(RID p_world, uint32_t p_level, const PackedByteArray &p_boxes_i32_bytes, bool p_mark_skyvis_dirty) {
@@ -1784,7 +2053,7 @@ void VoxelRTGI::world_push_invalidation_boxes(RID p_world, uint32_t p_level, con
 	const Vector3i anchor_cell = p_level == 0u
 			? _vgi_anchor_cell(world->frame_params.anchor_l0_m, world->config.l0_cell_size_m)
 			: _vgi_anchor_cell(world->frame_params.anchor_l1_m, world->config.l1_cell_size_m);
-	uint16_t *masks = reinterpret_cast<uint16_t *>(world->cpu_edge_masks_bytes[p_level].ptrw());
+	uint16_t *masks = world->cpu_edge_masks[p_level].ptr();
 	uint8_t *queued = world->cpu_skyvis_queued[p_level].ptrw();
 	const int32_t *boxes = reinterpret_cast<const int32_t *>(p_boxes_i32_bytes.ptr());
 	const int64_t box_count = p_boxes_i32_bytes.size() / BOX_STRIDE;

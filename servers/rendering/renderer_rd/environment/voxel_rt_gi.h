@@ -319,17 +319,36 @@ private:
 		uint32_t frame_counter = 0;
 		uint32_t inject_cursor = 0;
 
+		static constexpr uint32_t ACTIVE_STRAT_BUCKETS = 16u;
+
+		struct ActiveDirtyBox {
+			Vector3i min_cell;
+			Vector3i max_cell_excl;
+		};
+
 		RID edge_mask_3d[2];
 		RID sky_vis_3d[2];
 		RID sh_r_3d[2];
 		RID sh_g_3d[2];
 		RID sh_b_3d[2];
 
-		Vector<uint8_t> cpu_edge_masks_bytes[2];
+		LocalVector<uint16_t> cpu_edge_masks[2];
+		Vector<uint8_t> edge_mask_upload_bytes[2];
 		Vector<uint32_t> cpu_texel_world_key[2];
 		Vector<uint8_t> cpu_skyvis_queued[2];
 		bool edge_mask_dirty[2] = { false, false };
-		bool active_lists_dirty = false;
+		bool active_lists_full_rebuild[2] = { false, false };
+		bool active_buffer_upload_dirty = false;
+		LocalVector<ActiveDirtyBox> dirty_active_boxes[2];
+		LocalVector<uint64_t> active_buckets[2][ACTIVE_STRAT_BUCKETS];
+		LocalVector<uint32_t> cpu_active_slot[2];
+		HashMap<uint64_t, uint32_t> split_active_slot[2];
+		LocalVector<uint64_t> active_items_scratch;
+		LocalVector<int32_t> active_lut_x[2];
+		LocalVector<int32_t> active_lut_y[2];
+		LocalVector<int32_t> active_lut_z[2];
+		Vector3i active_lut_anchor[2];
+		bool active_lut_valid[2] = { false, false };
 		bool split_tables_dirty = false;
 		bool light_grid_dirty = false;
 		uint32_t invalidation_count = 0;
