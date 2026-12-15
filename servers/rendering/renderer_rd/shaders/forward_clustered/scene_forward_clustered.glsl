@@ -1285,6 +1285,291 @@ vec3 encode24(vec3 v) {
 }
 #endif // MODE_RENDER_NORMAL_ROUGHNESS
 
+#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(MODE_RENDER_SDF) && !defined(USE_VERTEX_LIGHTING)
+#define VGI_LLV_EDGE_NEG_X (1u << 0)
+#define VGI_LLV_EDGE_POS_X (1u << 1)
+#define VGI_LLV_EDGE_NEG_Z (1u << 2)
+#define VGI_LLV_EDGE_POS_Z (1u << 3)
+#define VGI_LLV_EDGE_NEG_Y (1u << 4)
+#define VGI_LLV_EDGE_POS_Y (1u << 5)
+#define VGI_LLV_CELL_SOLID (1u << 6)
+#define VGI_LLV_SPLIT_SHIFT 8u
+#define VGI_LLV_SPLIT_MASK (3u << VGI_LLV_SPLIT_SHIFT)
+#define VGI_LLV_SPLIT_DIAG_UP 1u
+#define VGI_LLV_SPLIT_DIAG_DOWN 2u
+#define VGI_LLV_CELL_VALID (1u << 12)
+
+struct FVgiLightVisSample {
+	bool initialized;
+	bool valid;
+	ivec3 c0_wc;
+	ivec2 step_xz;
+	vec2 frac_xz;
+	uint reach_parts; // bits 0..3: reachable (0,0),(sx,0),(0,sz),(sx,sz); bits 4..6: sub_part
+};
+
+uint vgi_llv_fetch_occ(ivec3 logical_cell, ivec3 anchor_cell, ivec3 dims) {
+	ivec3 world_cell = anchor_cell + logical_cell;
+	ivec3 m = world_cell % dims;
+	ivec3 tc = m + ivec3(lessThan(m, ivec3(0))) * dims;
+	return texelFetch(usampler3D(voxel_rt_gi_light_occ_tex, SAMPLER_NEAREST_CLAMP), tc, 0).r;
+}
+
+bool vgi_llv_step_axis_blocked(uint mask_from, uint mask_to, ivec3 step_dir) {
+	if (step_dir.x > 0) return ((mask_from & VGI_LLV_EDGE_POS_X) != 0u) || ((mask_to & VGI_LLV_EDGE_NEG_X) != 0u);
+	if (step_dir.x < 0) return ((mask_from & VGI_LLV_EDGE_NEG_X) != 0u) || ((mask_to & VGI_LLV_EDGE_POS_X) != 0u);
+	if (step_dir.z > 0) return ((mask_from & VGI_LLV_EDGE_POS_Z) != 0u) || ((mask_to & VGI_LLV_EDGE_NEG_Z) != 0u);
+	if (step_dir.z < 0) return ((mask_from & VGI_LLV_EDGE_NEG_Z) != 0u) || ((mask_to & VGI_LLV_EDGE_POS_Z) != 0u);
+	if (step_dir.y > 0) return ((mask_from & VGI_LLV_EDGE_POS_Y) != 0u) || ((mask_to & VGI_LLV_EDGE_NEG_Y) != 0u);
+	if (step_dir.y < 0) return ((mask_from & VGI_LLV_EDGE_NEG_Y) != 0u) || ((mask_to & VGI_LLV_EDGE_POS_Y) != 0u);
+	return false;
+}
+
+uint vgi_llv_resolve_sub_part(vec3 local01, vec2 normal_xz, uint edge_mask) {
+	uint mode = (edge_mask & VGI_LLV_SPLIT_MASK) >> VGI_LLV_SPLIT_SHIFT;
+	if (mode == VGI_LLV_SPLIT_DIAG_UP) {
+		float d = local01.z - local01.x;
+		if (abs(d) < 0.04) {
+			d = normal_xz.y - normal_xz.x;
+		}
+		return d >= 0.0 ? 0u : 1u;
+	} else if (mode == VGI_LLV_SPLIT_DIAG_DOWN) {
+		float d = (local01.x + local01.z) - 1.0;
+		if (abs(d) < 0.04) {
+			d = normal_xz.x + normal_xz.y;
+		}
+		return d <= 0.0 ? 0u : 1u;
+	}
+	return 0u;
+}
+
+bool vgi_llv_check_cardinal(ivec3 c0, uint m0, uint part0, ivec3 step_xz, ivec3 anchor_cell, ivec3 dims, out uint out_m, out uint out_part) {
+	out_m = 0u;
+	out_part = 0u;
+	ivec3 cn = c0 + step_xz;
+	if (any(lessThan(cn, ivec3(0))) || any(greaterThanEqual(cn, dims))) {
+		return false;
+	}
+	uint mode0 = (m0 & VGI_LLV_SPLIT_MASK) >> VGI_LLV_SPLIT_SHIFT;
+	if (mode0 == VGI_LLV_SPLIT_DIAG_UP) {
+		if (part0 == 0u && (step_xz.x > 0 || step_xz.z < 0)) return false;
+		if (part0 == 1u && (step_xz.x < 0 || step_xz.z > 0)) return false;
+	} else if (mode0 == VGI_LLV_SPLIT_DIAG_DOWN) {
+		if (part0 == 0u && (step_xz.x > 0 || step_xz.z > 0)) return false;
+		if (part0 == 1u && (step_xz.x < 0 || step_xz.z < 0)) return false;
+	}
+
+	out_m = vgi_llv_fetch_occ(cn, anchor_cell, dims);
+	if ((out_m & VGI_LLV_CELL_VALID) == 0u || (out_m & VGI_LLV_CELL_SOLID) != 0u) {
+		return false;
+	}
+	if (vgi_llv_step_axis_blocked(m0, out_m, step_xz)) {
+		return false;
+	}
+
+	uint moden = (out_m & VGI_LLV_SPLIT_MASK) >> VGI_LLV_SPLIT_SHIFT;
+	if (moden == VGI_LLV_SPLIT_DIAG_UP) {
+		out_part = (step_xz.x > 0 || step_xz.z < 0) ? 0u : 1u;
+	} else if (moden == VGI_LLV_SPLIT_DIAG_DOWN) {
+		out_part = (step_xz.x > 0 || step_xz.z > 0) ? 0u : 1u;
+	}
+	return true;
+}
+
+void vgi_llv_init_sample(vec3 vertex_view, vec3 geo_normal_view, mat4 inv_view_mat, inout FVgiLightVisSample s) {
+	s.initialized = true;
+	s.valid = false;
+	s.reach_parts = 0u;
+
+	vec3 anchor_m = vec3(
+		uintBitsToFloat(voxel_rt_gi_light_map.anchor_l0_x_bits),
+		uintBitsToFloat(voxel_rt_gi_light_map.anchor_l0_y_bits),
+		uintBitsToFloat(voxel_rt_gi_light_map.anchor_l0_z_bits)
+	);
+	float cs = max(uintBitsToFloat(voxel_rt_gi_light_map.cell_size_l0_bits), 0.01);
+	ivec3 dims = ivec3(voxel_rt_gi_light_map.dims_l0_x, voxel_rt_gi_light_map.dims_l0_y, voxel_rt_gi_light_map.dims_l0_z);
+	if (any(lessThanEqual(dims, ivec3(0)))) {
+		return;
+	}
+	float w2m = uintBitsToFloat(voxel_rt_gi_light_map.world_to_meters_bits);
+	ivec3 anchor_cell = ivec3(round(anchor_m / cs));
+
+	vec3 world_pos_m = (inv_view_mat * vec4(vertex_view, 1.0)).xyz * w2m;
+	vec3 raw_n = mat3(inv_view_mat) * geo_normal_view;
+	float n_len = length(raw_n);
+	vec3 world_n = n_len > 1e-5 ? raw_n / n_len : vec3(0.0, 1.0, 0.0);
+
+	vec3 sample_pos_m = world_pos_m + world_n * (0.05 * cs);
+	vec3 grid_f = (sample_pos_m - anchor_m) / cs;
+	ivec3 c0 = ivec3(floor(grid_f));
+	if (any(lessThan(c0, ivec3(0))) || any(greaterThanEqual(c0, dims))) {
+		return;
+	}
+	uint m0 = vgi_llv_fetch_occ(c0, anchor_cell, dims);
+	if ((m0 & VGI_LLV_CELL_VALID) == 0u) {
+		return;
+	}
+
+	if ((m0 & VGI_LLV_CELL_SOLID) != 0u) {
+		bool recovered = false;
+		const float step_scales[2] = float[2](0.35, 0.75);
+		for (int st = 0; st < 2; st++) {
+			vec3 probe_f = (world_pos_m + world_n * (cs * step_scales[st]) - anchor_m) / cs;
+			ivec3 pc = ivec3(floor(probe_f));
+			if (all(greaterThanEqual(pc, ivec3(0))) && all(lessThan(pc, dims))) {
+				uint pm = vgi_llv_fetch_occ(pc, anchor_cell, dims);
+				if ((pm & VGI_LLV_CELL_VALID) != 0u && (pm & VGI_LLV_CELL_SOLID) == 0u) {
+					grid_f = probe_f;
+					c0 = pc;
+					m0 = pm;
+					recovered = true;
+					break;
+				}
+			}
+		}
+		if (!recovered) {
+			const ivec3 axial_dirs[6] = ivec3[6](
+				ivec3(1, 0, 0), ivec3(-1, 0, 0),
+				ivec3(0, 1, 0), ivec3(0, -1, 0),
+				ivec3(0, 0, 1), ivec3(0, 0, -1)
+			);
+			float best_dot = -2.0;
+			ivec3 best_c = c0;
+			uint best_m = m0;
+			for (int a = 0; a < 6; a++) {
+				ivec3 nc = c0 + axial_dirs[a];
+				if (any(lessThan(nc, ivec3(0))) || any(greaterThanEqual(nc, dims))) {
+					continue;
+				}
+				uint nm = vgi_llv_fetch_occ(nc, anchor_cell, dims);
+				if ((nm & VGI_LLV_CELL_VALID) == 0u || (nm & VGI_LLV_CELL_SOLID) != 0u) {
+					continue;
+				}
+				float d = dot(vec3(axial_dirs[a]), world_n);
+				if (d > best_dot) {
+					best_dot = d;
+					best_c = nc;
+					best_m = nm;
+					recovered = true;
+				}
+			}
+			if (recovered) {
+				c0 = best_c;
+				m0 = best_m;
+				grid_f = vec3(c0) + vec3(0.5);
+			}
+		}
+		if (!recovered) {
+			return;
+		}
+	}
+
+	vec3 local01 = grid_f - vec3(c0);
+	uint part0 = vgi_llv_resolve_sub_part(local01, world_n.xz, m0);
+
+	s.c0_wc = anchor_cell + c0;
+	if (voxel_rt_gi_light_map.soft_blend == 0u) {
+		s.step_xz = ivec2(0);
+		s.frac_xz = vec2(0.0);
+		s.reach_parts = 1u | (part0 << 4u);
+		s.valid = true;
+		return;
+	}
+
+	int sx = local01.x >= 0.5 ? 1 : -1;
+	int sz = local01.z >= 0.5 ? 1 : -1;
+	vec2 frac_xz = abs(local01.xz - vec2(0.5));
+
+	uint mx = 0u;
+	uint part_x = 0u;
+	bool ok_x = vgi_llv_check_cardinal(c0, m0, part0, ivec3(sx, 0, 0), anchor_cell, dims, mx, part_x);
+
+	uint mz = 0u;
+	uint part_z = 0u;
+	bool ok_z = vgi_llv_check_cardinal(c0, m0, part0, ivec3(0, 0, sz), anchor_cell, dims, mz, part_z);
+
+	bool ok_xz = false;
+	bool via_x = ok_x && (mx & VGI_LLV_SPLIT_MASK) == 0u;
+	bool via_z = ok_z && (mz & VGI_LLV_SPLIT_MASK) == 0u;
+	if (via_x || via_z) {
+		ivec3 cxz = c0 + ivec3(sx, 0, sz);
+		if (all(greaterThanEqual(cxz, ivec3(0))) && all(lessThan(cxz, dims))) {
+			uint mxz = vgi_llv_fetch_occ(cxz, anchor_cell, dims);
+			if ((mxz & VGI_LLV_CELL_VALID) != 0u && (mxz & VGI_LLV_CELL_SOLID) == 0u && (mxz & VGI_LLV_SPLIT_MASK) == 0u) {
+				ok_xz = (via_x && !vgi_llv_step_axis_blocked(mx, mxz, ivec3(0, 0, sz))) ||
+					(via_z && !vgi_llv_step_axis_blocked(mz, mxz, ivec3(sx, 0, 0)));
+			}
+		}
+	}
+
+	s.step_xz = ivec2(sx, sz);
+	s.frac_xz = frac_xz;
+	s.reach_parts = 1u | (part0 << 4u) |
+		(ok_x ? (2u | (part_x << 5u)) : 0u) |
+		(ok_z ? (4u | (part_z << 6u)) : 0u) |
+		(ok_xz ? 8u : 0u);
+	s.valid = true;
+}
+
+float vgi_llv_tap_bit(ivec3 wc, uint part, FVoxelRtGiLightVisMeta meta, uint dx_dim, uint dxy_dim) {
+	ivec3 lc = wc - meta.box_min;
+	if (any(lessThan(lc, ivec3(0))) || any(greaterThanEqual(lc, meta.box_dims))) {
+		return 1.0;
+	}
+	uint cell_idx = uint(lc.z) * dxy_dim + uint(lc.y) * dx_dim + uint(lc.x);
+	uint word_val = voxel_rt_gi_light_vis_bits.words[meta.word_offset + (cell_idx >> 4u)];
+	uint vis2 = (word_val >> ((cell_idx & 15u) * 2u)) & 3u;
+	return ((vis2 >> part) & 1u) != 0u ? 1.0 : 0.0;
+}
+
+float vgi_llv_eval(uint meta_idx, vec3 vertex_view, vec3 geo_normal_view, mat4 inv_view_mat, inout FVgiLightVisSample s) {
+	if (meta_idx == 0xFFFFFFFFu || meta_idx >= voxel_rt_gi_light_map.meta_count) {
+		return 1.0;
+	}
+	if (!s.initialized) {
+		vgi_llv_init_sample(vertex_view, geo_normal_view, inv_view_mat, s);
+	}
+	if (!s.valid) {
+		return 1.0;
+	}
+
+	FVoxelRtGiLightVisMeta meta = voxel_rt_gi_light_vis_meta.metas[meta_idx];
+	if ((meta.flags & 1u) == 0u || meta.word_offset == 0xFFFFFFFFu || any(lessThanEqual(meta.box_dims, ivec3(0)))) {
+		return 1.0;
+	}
+
+	uint dx_dim = uint(meta.box_dims.x);
+	uint dxy_dim = uint(meta.box_dims.x * meta.box_dims.y);
+	if ((s.reach_parts & 14u) == 0u) {
+		return vgi_llv_tap_bit(s.c0_wc, (s.reach_parts >> 4u) & 1u, meta, dx_dim, dxy_dim);
+	}
+
+	float wx0 = 1.0 - s.frac_xz.x;
+	float wx1 = s.frac_xz.x;
+	float wz0 = 1.0 - s.frac_xz.y;
+	float wz1 = s.frac_xz.y;
+	float w00 = wx0 * wz0;
+	float vis_sum = vgi_llv_tap_bit(s.c0_wc, (s.reach_parts >> 4u) & 1u, meta, dx_dim, dxy_dim) * w00;
+	float w_sum = w00;
+	if ((s.reach_parts & 2u) != 0u) {
+		float w10 = wx1 * wz0;
+		vis_sum += vgi_llv_tap_bit(s.c0_wc + ivec3(s.step_xz.x, 0, 0), (s.reach_parts >> 5u) & 1u, meta, dx_dim, dxy_dim) * w10;
+		w_sum += w10;
+	}
+	if ((s.reach_parts & 4u) != 0u) {
+		float w01 = wx0 * wz1;
+		vis_sum += vgi_llv_tap_bit(s.c0_wc + ivec3(0, 0, s.step_xz.y), (s.reach_parts >> 6u) & 1u, meta, dx_dim, dxy_dim) * w01;
+		w_sum += w01;
+	}
+	if ((s.reach_parts & 8u) != 0u) {
+		float w11 = wx1 * wz1;
+		vis_sum += vgi_llv_tap_bit(s.c0_wc + ivec3(s.step_xz.x, 0, s.step_xz.y), 0u, meta, dx_dim, dxy_dim) * w11;
+		w_sum += w11;
+	}
+	return vis_sum / w_sum;
+}
+#endif // !MODE_RENDER_DEPTH && !MODE_UNSHADED && !MODE_RENDER_SDF && !USE_VERTEX_LIGHTING
+
 void fragment_shader(in SceneData scene_data) {
 	uint instance_index = instance_index_interp;
 
@@ -2761,12 +3046,10 @@ void fragment_shader(in SceneData scene_data) {
 	}
 
 #ifndef USE_VERTEX_LIGHTING
-	uint vgi_local_vis_mask = 0xFFFFFFFFu;
-	if (sc_voxel_rt_gi_local_light_vis()) {
-		ivec2 vgi_vis_size = textureSize(usampler2D(voxel_rt_gi_light_vis_buffer, SAMPLER_NEAREST_CLAMP), 0);
-		ivec2 vgi_vis_pix = clamp(ivec2(screen_uv * vec2(vgi_vis_size)), ivec2(0), max(vgi_vis_size - ivec2(1), ivec2(0)));
-		vgi_local_vis_mask = texelFetch(usampler2D(voxel_rt_gi_light_vis_buffer, SAMPLER_NEAREST_CLAMP), vgi_vis_pix, 0).r;
-	}
+	FVgiLightVisSample vgi_llv_sample;
+	vgi_llv_sample.initialized = false;
+	vgi_llv_sample.valid = false;
+	vgi_llv_sample.reach_parts = 0u;
 
 	{ //omni lights
 
@@ -2805,33 +3088,65 @@ void fragment_shader(in SceneData scene_data) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
-				if (sc_voxel_rt_gi_local_light_vis() && light_index < voxel_rt_gi_light_map.omni_count) {
-					uint vgi_slot = voxel_rt_gi_light_map.entries[light_index] & 0xFFu;
-					if (vgi_slot < 32u && (vgi_local_vis_mask & (1u << vgi_slot)) == 0u) {
+				if (sc_voxel_rt_gi_local_light_vis()) {
+					vec3 vgi_lvec = omni_lights.data[light_index].position - vertex;
+					float vgi_inv_r = omni_lights.data[light_index].inv_radius;
+					if (dot(vgi_lvec, vgi_lvec) * (vgi_inv_r * vgi_inv_r) >= 1.0) {
 						continue;
 					}
-				}
-
-				light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
+					float vgi_vis = 1.0;
+					if (light_index < voxel_rt_gi_light_map.omni_count) {
+						vgi_vis = vgi_llv_eval(voxel_rt_gi_light_map.entries[light_index], vertex, geo_normal, inv_view_matrix, vgi_llv_sample);
+						if (vgi_vis <= 0.001) {
+							continue;
+						}
+					}
+					vec3 vgi_diff = vec3(0.0);
+					vec3 vgi_spec = vec3(0.0);
+					light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
-						backlight,
+							backlight,
 #endif
 #ifdef LIGHT_TRANSMITTANCE_USED
-						transmittance_color,
-						transmittance_depth,
-						transmittance_boost,
+							transmittance_color,
+							transmittance_depth,
+							transmittance_boost,
 #endif
 #ifdef LIGHT_RIM_USED
-						rim,
-						rim_tint,
+							rim,
+							rim_tint,
 #endif
 #ifdef LIGHT_CLEARCOAT_USED
-						clearcoat, clearcoat_roughness, geo_normal,
+							clearcoat, clearcoat_roughness, geo_normal,
 #endif // LIGHT_CLEARCOAT_USED
 #ifdef LIGHT_ANISOTROPY_USED
-						binormal, tangent, anisotropy,
+							binormal, tangent, anisotropy,
 #endif
-						diffuse_light, direct_specular_light);
+							vgi_diff, vgi_spec);
+					diffuse_light += vgi_diff * vgi_vis;
+					direct_specular_light += vgi_spec * vgi_vis;
+				} else {
+					light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
+#ifdef LIGHT_BACKLIGHT_USED
+							backlight,
+#endif
+#ifdef LIGHT_TRANSMITTANCE_USED
+							transmittance_color,
+							transmittance_depth,
+							transmittance_boost,
+#endif
+#ifdef LIGHT_RIM_USED
+							rim,
+							rim_tint,
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+							clearcoat, clearcoat_roughness, geo_normal,
+#endif // LIGHT_CLEARCOAT_USED
+#ifdef LIGHT_ANISOTROPY_USED
+							binormal, tangent, anisotropy,
+#endif
+							diffuse_light, direct_specular_light);
+				}
 			}
 		}
 	}
@@ -2873,33 +3188,65 @@ void fragment_shader(in SceneData scene_data) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
-				if (sc_voxel_rt_gi_local_light_vis() && light_index < voxel_rt_gi_light_map.spot_count) {
-					uint vgi_slot = voxel_rt_gi_light_map.entries[voxel_rt_gi_light_map.omni_count + light_index] & 0xFFu;
-					if (vgi_slot < 32u && (vgi_local_vis_mask & (1u << vgi_slot)) == 0u) {
+				if (sc_voxel_rt_gi_local_light_vis()) {
+					vec3 vgi_lvec = spot_lights.data[light_index].position - vertex;
+					float vgi_inv_r = spot_lights.data[light_index].inv_radius;
+					if (dot(vgi_lvec, vgi_lvec) * (vgi_inv_r * vgi_inv_r) >= 1.0) {
 						continue;
 					}
-				}
-
-				light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
+					float vgi_vis = 1.0;
+					if (light_index < voxel_rt_gi_light_map.spot_count) {
+						vgi_vis = vgi_llv_eval(voxel_rt_gi_light_map.entries[voxel_rt_gi_light_map.omni_count + light_index], vertex, geo_normal, inv_view_matrix, vgi_llv_sample);
+						if (vgi_vis <= 0.001) {
+							continue;
+						}
+					}
+					vec3 vgi_diff = vec3(0.0);
+					vec3 vgi_spec = vec3(0.0);
+					light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
-						backlight,
+							backlight,
 #endif
 #ifdef LIGHT_TRANSMITTANCE_USED
-						transmittance_color,
-						transmittance_depth,
-						transmittance_boost,
+							transmittance_color,
+							transmittance_depth,
+							transmittance_boost,
 #endif
 #ifdef LIGHT_RIM_USED
-						rim,
-						rim_tint,
+							rim,
+							rim_tint,
 #endif
 #ifdef LIGHT_CLEARCOAT_USED
-						clearcoat, clearcoat_roughness, geo_normal,
+							clearcoat, clearcoat_roughness, geo_normal,
 #endif // LIGHT_CLEARCOAT_USED
 #ifdef LIGHT_ANISOTROPY_USED
-						binormal, tangent, anisotropy,
+							binormal, tangent, anisotropy,
 #endif
-						diffuse_light, direct_specular_light);
+							vgi_diff, vgi_spec);
+					diffuse_light += vgi_diff * vgi_vis;
+					direct_specular_light += vgi_spec * vgi_vis;
+				} else {
+					light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
+#ifdef LIGHT_BACKLIGHT_USED
+							backlight,
+#endif
+#ifdef LIGHT_TRANSMITTANCE_USED
+							transmittance_color,
+							transmittance_depth,
+							transmittance_boost,
+#endif
+#ifdef LIGHT_RIM_USED
+							rim,
+							rim_tint,
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+							clearcoat, clearcoat_roughness, geo_normal,
+#endif // LIGHT_CLEARCOAT_USED
+#ifdef LIGHT_ANISOTROPY_USED
+							binormal, tangent, anisotropy,
+#endif
+							diffuse_light, direct_specular_light);
+				}
 			}
 		}
 	}

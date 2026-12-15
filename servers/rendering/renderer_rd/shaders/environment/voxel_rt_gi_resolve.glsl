@@ -4,7 +4,7 @@
 
 #VERSION_DEFINES
 
-#if defined(MODE_LOCAL_LIGHT_VIS) || defined(MODE_DEBUG_HIT)
+#if defined(MODE_DEBUG_HIT)
 #extension GL_EXT_ray_query : require
 #endif
 
@@ -16,7 +16,7 @@ layout(set = 0, binding = 0, std140) uniform FrameParamsBlock {
 	FVoxelRtGiFrameParams fp;
 };
 
-#if defined(MODE_LOCAL_LIGHT_VIS) || defined(MODE_DEBUG_HIT)
+#if defined(MODE_DEBUG_HIT)
 
 layout(set = 0, binding = 1) uniform accelerationStructureEXT tlas;
 
@@ -36,7 +36,7 @@ layout(set = 0, binding = 4, std430) restrict readonly buffer EmissivePaletteBuf
 
 #endif
 
-#if !defined(MODE_LOCAL_LIGHT_VIS) && !defined(MODE_DEBUG_HIT) && !defined(MODE_TEMPORAL_ACCUM) && !defined(MODE_ATROUS_DENOISE)
+#if !defined(MODE_DEBUG_HIT) && !defined(MODE_TEMPORAL_ACCUM) && !defined(MODE_ATROUS_DENOISE)
 
 layout(set = 0, binding = 1) uniform texture2D depth_buffer;
 layout(set = 0, binding = 2) uniform texture2D normal_roughness_buffer;
@@ -62,158 +62,7 @@ layout(set = 0, binding = 15, std430) restrict readonly buffer SplitPoolBuffer {
 
 #endif
 
-#ifdef MODE_LOCAL_LIGHT_VIS
-
-layout(set = 0, binding = 5) uniform texture2D depth_buffer;
-layout(set = 0, binding = 6) uniform texture2D normal_roughness_buffer;
-layout(set = 0, binding = 7) uniform sampler nearest_clamp;
-
-layout(set = 0, binding = 8, std430) restrict readonly buffer ClusterBuffer {
-	uint cluster_data[];
-};
-
-layout(set = 0, binding = 9, std430) restrict readonly buffer LocalLightBuffer {
-	FVoxelRtGiLight local_lights[];
-};
-
-// [0..3]: omni_count, spot_count, pad0, pad1; entries[]: (gi_idx << 8u) | (shadow_slot & 0xFFu)
-layout(set = 0, binding = 10, std430) restrict readonly buffer ViewLightMapBuffer {
-	uint omni_count;
-	uint spot_count;
-	uint pad0;
-	uint pad1;
-	uint entries[];
-} view_light_map;
-
-layout(r32ui, set = 0, binding = 11) uniform restrict writeonly uimage2D local_light_vis_out;
-
-layout(push_constant, std430) uniform VisPush {
-	uint omni_count;
-	uint spot_count;
-	uint pad0;
-	uint pad1;
-} push;
-
-vec3 vgi_decode_view_normal(vec4 nr) {
-	float r = nr.w;
-	if (r > 0.5) r = 1.0 - r;
-	vec3 vn = normalize(nr.xyz * 2.0 - 1.0);
-	return vn;
-}
-
-void main() {
-	ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(pix, fp.half_size))) {
-		return;
-	}
-
-	vec2 uv = (vec2(pix) + 0.5) / vec2(fp.half_size);
-	float depth = textureLod(sampler2D(depth_buffer, nearest_clamp), uv, 0.0).r;
-	if (depth <= 0.0) {
-		imageStore(local_light_vis_out, pix, uvec4(0xFFFFFFFFu));
-		return;
-	}
-
-	bool has_tlas = (floatBitsToUint(fp.camera_world_pos_and_flags.w) & (1u << 3)) != 0u;
-	if (!has_tlas || fp.light_count == 0u) {
-		imageStore(local_light_vis_out, pix, uvec4(0xFFFFFFFFu));
-		return;
-	}
-
-	vec4 clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
-	vec4 view_pos = fp.inv_projection * clip;
-	view_pos.xyz /= max(view_pos.w, 1e-6);
-
-	vec3 world_pos_m = (fp.view_to_world * vec4(view_pos.xyz, 1.0)).xyz * fp.world_to_meters;
-	vec3 view_n = vgi_decode_view_normal(textureLod(sampler2D(normal_roughness_buffer, nearest_clamp), uv, 0.0));
-	vec3 world_n = normalize(mat3(fp.view_to_world) * view_n);
-
-	uvec2 cluster_xy = uvec2(floor(vec2(pix) * (vec2(fp.screen_size) / vec2(fp.half_size)))) >> fp.cluster_shift;
-	uint cluster_z = uint(clamp((-view_pos.z / max(fp.z_far, 1.0)) * 32.0, 0.0, 31.0));
-	uint cluster_offset = (fp.cluster_width * cluster_xy.y + cluster_xy.x) * (fp.max_cluster_element_div32 + 32u);
-
-	uint vis_mask = 0xFFFFFFFFu;
-	uint tested_rays = 0u;
-
-	// Test Omni lights in this cluster (mapped to GI shadow slots 0..31).
-	uint omni_item_mm = cluster_data[cluster_offset + fp.max_cluster_element_div32 + cluster_z];
-	uint omni_min = omni_item_mm & 0xFFFFu;
-	uint omni_max = omni_item_mm >> 16u;
-	uint omni_from = omni_min >> 5u;
-	uint omni_to = (omni_max == 0u) ? 0u : ((omni_max - 1u) >> 5u) + 1u;
-
-	for (uint w = omni_from; w < omni_to && tested_rays < 4u; w++) {
-		uint word_mask = cluster_data[cluster_offset + w];
-		int lmin = clamp(int(omni_min) - int(w) * 32, 0, 31);
-		int lwidth = clamp(int(omni_max) - int(w) * 32 - lmin, 0, 32 - lmin);
-		word_mask &= bitfieldInsert(0u, 0xFFFFFFFFu, lmin, lwidth);
-		while (word_mask != 0u && tested_rays < 4u) {
-			uint bit = findMSB(word_mask);
-			word_mask &= ~(1u << bit);
-			uint li = 32u * w + bit;
-			if (li >= push.omni_count || li >= view_light_map.omni_count) continue;
-			uint packed = view_light_map.entries[li];
-			uint slot = packed & 0xFFu;
-			uint gi_idx = packed >> 8u;
-			if (slot >= 32u || gi_idx >= fp.light_count) continue;
-			FVoxelRtGiLight l = local_lights[gi_idx];
-			vec3 delta = l.position_m - world_pos_m;
-			float dist = length(delta);
-			if (dist <= 0.05 || dist >= l.radius_m) continue;
-			vec3 dir = delta / dist;
-			if (dot(world_n, dir) <= -0.05) {
-				vis_mask &= ~(1u << l.shadow_slot);
-				continue;
-			}
-			tested_rays++;
-			if (!vgi_trace_shadow(world_pos_m + world_n * 0.04, dir, 0.01, max(0.02, dist - 0.08))) {
-				vis_mask &= ~(1u << l.shadow_slot);
-			}
-		}
-	}
-
-	// Test Spot lights in this cluster.
-	uint spot_offset = cluster_offset + fp.cluster_type_size;
-	uint spot_item_mm = cluster_data[spot_offset + fp.max_cluster_element_div32 + cluster_z];
-	uint spot_min = spot_item_mm & 0xFFFFu;
-	uint spot_max = spot_item_mm >> 16u;
-	uint spot_from = spot_min >> 5u;
-	uint spot_to = (spot_max == 0u) ? 0u : ((spot_max - 1u) >> 5u) + 1u;
-
-	for (uint w = spot_from; w < spot_to && tested_rays < 4u; w++) {
-		uint word_mask = cluster_data[spot_offset + w];
-		int lmin = clamp(int(spot_min) - int(w) * 32, 0, 31);
-		int lwidth = clamp(int(spot_max) - int(w) * 32 - lmin, 0, 32 - lmin);
-		word_mask &= bitfieldInsert(0u, 0xFFFFFFFFu, lmin, lwidth);
-		while (word_mask != 0u && tested_rays < 4u) {
-			uint bit = findMSB(word_mask);
-			word_mask &= ~(1u << bit);
-			uint li = 32u * w + bit;
-			if (li >= push.spot_count || li >= view_light_map.spot_count) continue;
-			uint packed = view_light_map.entries[view_light_map.omni_count + li];
-			uint slot = packed & 0xFFu;
-			uint gi_idx = packed >> 8u;
-			if (slot >= 32u || gi_idx >= fp.light_count) continue;
-			FVoxelRtGiLight l = local_lights[gi_idx];
-			vec3 delta = l.position_m - world_pos_m;
-			float dist = length(delta);
-			if (dist <= 0.05 || dist >= l.radius_m) continue;
-			vec3 dir = delta / dist;
-			if (dot(world_n, dir) <= -0.05) {
-				vis_mask &= ~(1u << l.shadow_slot);
-				continue;
-			}
-			tested_rays++;
-			if (!vgi_trace_shadow(world_pos_m + world_n * 0.04, dir, 0.01, max(0.02, dist - 0.08))) {
-				vis_mask &= ~(1u << l.shadow_slot);
-			}
-		}
-	}
-
-	imageStore(local_light_vis_out, pix, uvec4(vis_mask));
-}
-
-#elif defined(MODE_DEBUG_HIT)
+#ifdef MODE_DEBUG_HIT
 
 layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D debug_out;
 

@@ -137,6 +137,13 @@ struct FVoxelRtGiSplitEntry {
 	vec4 sh_b;
 };
 
+struct FVoxelRtGiLightVisMeta {
+	ivec3 box_min;
+	uint word_offset;
+	ivec3 box_dims;
+	uint flags; // bit 0 = valid, bit 1 = is_spot
+};
+
 uint vgi_hash_u32(uint x) {
 	x = ((x >> 16u) ^ x) * 0x45d9f3bu;
 	x = ((x >> 16u) ^ x) * 0x45d9f3bu;

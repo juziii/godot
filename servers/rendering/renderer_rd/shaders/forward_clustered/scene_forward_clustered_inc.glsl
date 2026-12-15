@@ -574,15 +574,37 @@ material_feedback;
 #endif
 
 #ifndef MODE_RENDER_SDF
-layout(set = 1, binding = 39) uniform utexture2D voxel_rt_gi_light_vis_buffer;
+struct FVoxelRtGiLightVisMeta {
+	ivec3 box_min;
+	uint word_offset;
+	ivec3 box_dims;
+	uint flags; // bit 0 = valid, bit 1 = is_spot
+};
+layout(set = 1, binding = 39) uniform utexture3D voxel_rt_gi_light_occ_tex;
 layout(set = 1, binding = 40, std430) restrict readonly buffer VoxelRtGiLightMap {
 	uint omni_count;
 	uint spot_count;
-	uint pad0;
-	uint pad1;
-	uint entries[]; // (gi_idx << 8u) | (shadow_slot & 0xFFu); 0xFFu = unshadowed
+	uint soft_blend;
+	uint meta_count;
+	uint anchor_l0_x_bits;
+	uint anchor_l0_y_bits;
+	uint anchor_l0_z_bits;
+	uint cell_size_l0_bits;
+	int dims_l0_x;
+	int dims_l0_y;
+	int dims_l0_z;
+	uint world_to_meters_bits;
+	uint entries[]; // meta_idx or 0xFFFFFFFFu (unshadowed)
 }
 voxel_rt_gi_light_map;
+layout(set = 1, binding = 41, std430) restrict readonly buffer VoxelRtGiLightVisMetaBuf {
+	FVoxelRtGiLightVisMeta metas[];
+}
+voxel_rt_gi_light_vis_meta;
+layout(set = 1, binding = 42, std430) restrict readonly buffer VoxelRtGiLightVisBitsBuf {
+	uint words[];
+}
+voxel_rt_gi_light_vis_bits;
 #endif
 
 /* Set 2 Skeleton & Instancing (can change per item) */
