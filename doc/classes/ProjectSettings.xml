@@ -3195,6 +3195,10 @@
 		<member name="rendering/lights_and_shadows/directional_shadow/16_bits" type="bool" setter="" getter="" default="true">
 			Use 16 bits for the directional shadow depth map. Enabling this results in shadows having less precision and may result in shadow acne, but can lead to performance improvements on some devices.
 		</member>
+		<member name="rendering/lights_and_shadows/directional_shadow/far_split_update_interval" type="int" setter="" getter="" default="1">
+			Maximum number of frames between redraws of the farthest directional shadow split. At [code]1[/code] all splits are redrawn every frame. At [code]4[/code] the third split is redrawn every two frames and the fourth every four frames, on different frames. Moving shadow casters can leave stale shadows for up to three frames.
+			Only applies to Forward+ with one shadow-casting directional light using four splits and a single view. Changes to the render target, shadow atlas, light or camera can trigger earlier redraws.
+		</member>
 		<member name="rendering/lights_and_shadows/directional_shadow/size" type="int" setter="" getter="" default="4096">
 			The directional shadow's size in pixels. Higher values will result in sharper shadows, at the cost of performance. The value is rounded up to the nearest power of 2.
 		</member>
