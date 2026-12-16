@@ -334,6 +334,9 @@ void LightStorage::light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_m
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
+	if (light->shadow_caster_mask == p_caster_mask) {
+		return;
+	}
 	light->shadow_caster_mask = p_caster_mask;
 
 	light->version++;
@@ -2834,6 +2837,51 @@ void LightStorage::update_directional_shadow_atlas() {
 		directional_shadow.fb = RD::get_singleton()->framebuffer_create(fb_tex);
 	}
 }
+
+uint32_t LightStorage::directional_shadow_get_reuse_mask(const RenderDataRD *p_render_data) {
+	DirectionalShadow::FarSplitCache &cache = directional_shadow.cache;
+	const int interval = CLAMP(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/directional_shadow/far_split_update_interval"), 1, 4);
+	const auto &passes = p_render_data->directional_shadows;
+	if (interval == 1 || directional_shadow.light_count != 1 || passes.size() != 4 || p_render_data->render_buffers.is_null() || p_render_data->render_buffers->get_view_count() != 1) {
+		cache.light = RID();
+		return 0;
+	}
+
+	const RID target = p_render_data->render_buffers->get_render_target();
+	const RID instance = p_render_data->render_shadows[passes[0]].light;
+	LightInstance *li = light_instance_owner.get_or_null(instance);
+	const Light *light = light_owner.get_or_null(li->light);
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	const bool valid = target.is_valid() && cache.target == target && cache.light == instance && cache.light_version == light->version && cache.frame + 1 == frame;
+	cache.target = target;
+	cache.light = instance;
+	cache.light_version = light->version;
+	cache.frame = frame;
+
+	uint32_t reuse_mask = 0;
+	for (int i = 2; i < 4; i++) {
+		// Keep the nearer two splits live. Stagger updates of the outer pair.
+		const uint64_t period = i == 2 ? interval / 2 : interval;
+		LightInstance::ShadowTransform &current = li->shadow_transform[i];
+		LightInstance::ShadowTransform &previous = cache.transforms[i - 2];
+		const uint64_t count = p_render_data->render_shadows[passes[i]].instances.size();
+		const real_t max_motion = 8 * current.shadow_texel_size;
+		if (valid && frame % period != uint64_t(i - 2) && count == cache.caster_counts[i - 2] &&
+				Math::is_equal_approx(current.split, previous.split) && Math::is_equal_approx(current.shadow_texel_size, previous.shadow_texel_size) &&
+				current.transform.origin.distance_squared_to(previous.transform.origin) <= max_motion * max_motion &&
+				current.transform.basis.get_column(2).dot(previous.transform.basis.get_column(2)) > 0.999999f) {
+			// The atlas rect is assigned during drawing, after the transform is cached.
+			previous.atlas_rect = current.atlas_rect;
+			current = previous;
+			reuse_mask |= 1u << i;
+		} else {
+			previous = current;
+			cache.caster_counts[i - 2] = count;
+		}
+	}
+	return reuse_mask;
+}
+
 void LightStorage::directional_shadow_atlas_set_size(int p_size, bool p_16_bits) {
 	p_size = Math::nearest_power_of_2_templated(p_size);
 
@@ -2842,6 +2890,7 @@ void LightStorage::directional_shadow_atlas_set_size(int p_size, bool p_16_bits)
 	}
 
 	directional_shadow.size = p_size;
+	directional_shadow.cache.light = RID();
 	directional_shadow.use_16_bits = p_16_bits;
 
 	if (directional_shadow.depth.is_valid()) {

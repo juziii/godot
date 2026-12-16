@@ -459,6 +459,16 @@ private:
 		int size = 0;
 		bool use_16_bits = true;
 		int current_light = 0;
+
+		// One atlas is shared by all views. Only the last single-light view can reuse it.
+		struct FarSplitCache {
+			RID target;
+			RID light;
+			uint64_t light_version = 0;
+			uint64_t frame = 0;
+			LightInstance::ShadowTransform transforms[2];
+			uint64_t caster_counts[2] = {};
+		} cache;
 	} directional_shadow;
 
 	/* SHADOW CUBEMAPS */
@@ -1228,6 +1238,7 @@ public:
 
 	Rect2i get_directional_shadow_rect();
 	void update_directional_shadow_atlas();
+	uint32_t directional_shadow_get_reuse_mask(const RenderDataRD *p_render_data);
 
 	_FORCE_INLINE_ RID directional_shadow_get_texture() {
 		return directional_shadow.depth;
