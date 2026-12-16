@@ -643,6 +643,60 @@ void VoxelRTGI::_free_proxy_entry(WorldState *p_world, ProxyEntry &p_entry) {
 	p_entry.vertex_count = 0;
 	p_entry.index_count = 0;
 	p_entry.dirty_blas = false;
+	p_entry.pending_gpu_upload = false;
+	p_entry.pending_vertex_bytes.clear();
+	p_entry.pending_index_bytes.clear();
+}
+
+bool VoxelRTGI::_materialize_proxy_entry(ProxyEntry &p_entry) {
+	if (!p_entry.pending_gpu_upload) {
+		return p_entry.blas.is_valid();
+	}
+	p_entry.pending_gpu_upload = false;
+
+	const uint32_t v_count = p_entry.vertex_count;
+	const uint32_t i_count = p_entry.index_count;
+	if (v_count < 3 || i_count < 3 || p_entry.pending_vertex_bytes.size() < v_count * 12u || p_entry.pending_index_bytes.size() < i_count * 4u) {
+		p_entry.pending_vertex_bytes.clear();
+		p_entry.pending_index_bytes.clear();
+		return false;
+	}
+
+	RD *rd = RD::get_singleton();
+	p_entry.vertex_buffer = rd->vertex_buffer_create(
+			p_entry.pending_vertex_bytes.size(),
+			Span<uint8_t>(const_cast<uint8_t *>(p_entry.pending_vertex_bytes.ptr()), p_entry.pending_vertex_bytes.size()),
+			RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+	p_entry.index_buffer = rd->index_buffer_create(
+			i_count,
+			RD::INDEX_BUFFER_FORMAT_UINT32,
+			Span<uint8_t>(const_cast<uint8_t *>(p_entry.pending_index_bytes.ptr()), p_entry.pending_index_bytes.size()),
+			false,
+			RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+	p_entry.pending_vertex_bytes.clear();
+	p_entry.pending_index_bytes.clear();
+
+	RD::AccelerationStructureGeometry geom;
+	geom.type = RD::AccelerationStructureGeometry::TYPE_TRIANGLES;
+	geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
+	geom.geometry.triangles.vertex_buffer = p_entry.vertex_buffer;
+	geom.geometry.triangles.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
+	geom.geometry.triangles.vertex_stride = 12;
+	geom.geometry.triangles.vertex_count = v_count;
+	geom.geometry.triangles.index_buffer = p_entry.index_buffer;
+	geom.geometry.triangles.index_count = i_count;
+	p_entry.blas = rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	p_entry.dirty_blas = true;
+
+	if (p_entry.blas.is_null()) {
+		_vgi_free_rid(p_entry.vertex_buffer);
+		_vgi_free_rid(p_entry.index_buffer);
+		p_entry.vertex_count = 0;
+		p_entry.index_count = 0;
+		p_entry.dirty_blas = false;
+		return false;
+	}
+	return true;
 }
 
 VoxelRTGI::PrimitiveAllocation VoxelRTGI::_alloc_primitives(WorldState *p_world, uint32_t p_count, const PackedPrimitive *p_data) {
@@ -684,20 +738,46 @@ VoxelRTGI::PrimitiveAllocation VoxelRTGI::_alloc_primitives(WorldState *p_world,
 		memset(p_world->cpu_primitives.ptr() + alloc.offset, 0, p_count * sizeof(PackedPrimitive));
 	}
 
-	if (p_world->gpu_allocated) {
-		if (p_world->primitive_bump > p_world->primitive_capacity || p_world->primitive_buffer.is_null()) {
-			const uint32_t new_cap = _vgi_next_pow2(MAX(p_world->primitive_bump, 4096u));
-			_vgi_free_rid(p_world->primitive_buffer);
-			p_world->primitive_capacity = new_cap;
-			p_world->primitive_buffer = RD::get_singleton()->storage_buffer_create(new_cap * uint32_t(sizeof(PackedPrimitive)));
-			if (p_world->primitive_bump > 0) {
-				RD::get_singleton()->buffer_update(p_world->primitive_buffer, 0, p_world->primitive_bump * uint32_t(sizeof(PackedPrimitive)), p_world->cpu_primitives.ptr());
-			}
-		} else {
-			RD::get_singleton()->buffer_update(p_world->primitive_buffer, alloc.offset * uint32_t(sizeof(PackedPrimitive)), p_count * uint32_t(sizeof(PackedPrimitive)), p_world->cpu_primitives.ptr() + alloc.offset);
-		}
-	}
+	p_world->primitive_dirty_min = MIN(p_world->primitive_dirty_min, alloc.offset);
+	p_world->primitive_dirty_max_excl = MAX(p_world->primitive_dirty_max_excl, alloc.offset + p_count);
 	return alloc;
+}
+
+void VoxelRTGI::_sync_primitives_buffer(WorldState *p_world) {
+	if (!p_world->gpu_allocated || p_world->primitive_bump == 0) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	if (p_world->primitive_buffer.is_null() || p_world->primitive_bump > p_world->primitive_capacity) {
+		const uint32_t new_cap = _vgi_next_pow2(MAX(p_world->primitive_bump, 131072u));
+		_vgi_free_rid(p_world->primitive_buffer);
+		p_world->primitive_capacity = new_cap;
+		p_world->primitive_buffer = rd->storage_buffer_create(new_cap * uint32_t(sizeof(PackedPrimitive)));
+		p_world->primitive_full_upload_dirty = true;
+	}
+
+	if (p_world->primitive_full_upload_dirty) {
+		rd->buffer_update(
+				p_world->primitive_buffer,
+				0,
+				p_world->primitive_bump * uint32_t(sizeof(PackedPrimitive)),
+				p_world->cpu_primitives.ptr());
+		p_world->primitive_full_upload_dirty = false;
+		p_world->primitive_dirty_min = UINT32_MAX;
+		p_world->primitive_dirty_max_excl = 0;
+	} else if (p_world->primitive_dirty_min < p_world->primitive_dirty_max_excl) {
+		const uint32_t clamped_max = MIN(p_world->primitive_dirty_max_excl, p_world->primitive_bump);
+		if (clamped_max > p_world->primitive_dirty_min) {
+			const uint32_t dirty_count = clamped_max - p_world->primitive_dirty_min;
+			rd->buffer_update(
+					p_world->primitive_buffer,
+					p_world->primitive_dirty_min * uint32_t(sizeof(PackedPrimitive)),
+					dirty_count * uint32_t(sizeof(PackedPrimitive)),
+					p_world->cpu_primitives.ptr() + p_world->primitive_dirty_min);
+		}
+		p_world->primitive_dirty_min = UINT32_MAX;
+		p_world->primitive_dirty_max_excl = 0;
+	}
 }
 
 void VoxelRTGI::_free_primitives(WorldState *p_world, PrimitiveAllocation p_alloc) {
@@ -763,6 +843,9 @@ void VoxelRTGI::_release_world_rt_gi_resources(WorldState *p_world) {
 	_vgi_free_rid(p_world->primitive_buffer);
 	p_world->primitive_capacity = 0;
 	p_world->primitive_bump = 0;
+	p_world->primitive_full_upload_dirty = false;
+	p_world->primitive_dirty_min = UINT32_MAX;
+	p_world->primitive_dirty_max_excl = 0;
 	p_world->primitive_free_list.clear();
 	p_world->cpu_primitives.clear();
 
@@ -821,7 +904,7 @@ void VoxelRTGI::_release_world_light_vis_resources(WorldState *p_world) {
 	ERR_FAIL_NULL(p_world);
 
 	_vgi_free_rid(p_world->light_occ_3d);
-	p_world->cpu_light_occ_masks_bytes.clear();
+	p_world->cpu_light_occ_masks.clear();
 	p_world->light_occ_dirty = false;
 	p_world->has_explicit_light_occ = false;
 
@@ -864,8 +947,8 @@ void VoxelRTGI::_ensure_world_light_vis_resources(WorldState *p_world) {
 	const Vector3i l0_dims = p_world->config.l0_dims;
 	ERR_FAIL_COND(l0_dims.x <= 0 || l0_dims.y <= 0 || l0_dims.z <= 0);
 	const uint64_t total_cells = uint64_t(l0_dims.x) * uint64_t(l0_dims.y) * uint64_t(l0_dims.z);
-	p_world->cpu_light_occ_masks_bytes.resize(int64_t(total_cells * sizeof(uint16_t)));
-	memset(p_world->cpu_light_occ_masks_bytes.ptrw(), 0, p_world->cpu_light_occ_masks_bytes.size());
+	p_world->cpu_light_occ_masks.resize(uint32_t(total_cells));
+	memset(p_world->cpu_light_occ_masks.ptr(), 0, size_t(total_cells) * sizeof(uint16_t));
 
 	RD::TextureFormat tf_mask;
 	tf_mask.texture_type = RD::TEXTURE_TYPE_3D;
@@ -1013,11 +1096,11 @@ void VoxelRTGI::_ensure_world_gpu_resources(WorldState *p_world) {
 		p_world->tlas = RD::get_singleton()->tlas_create(p_world->tlas_capacity, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
 	}
 
-	if (p_world->primitive_bump > 0) {
-		const uint32_t prim_cap = _vgi_next_pow2(MAX(p_world->primitive_bump, 4096u));
+	{
+		const uint32_t prim_cap = _vgi_next_pow2(MAX(p_world->primitive_bump, 131072u));
 		p_world->primitive_capacity = prim_cap;
 		p_world->primitive_buffer = RD::get_singleton()->storage_buffer_create(prim_cap * uint32_t(sizeof(PackedPrimitive)));
-		RD::get_singleton()->buffer_update(p_world->primitive_buffer, 0, p_world->primitive_bump * uint32_t(sizeof(PackedPrimitive)), p_world->cpu_primitives.ptr());
+		p_world->primitive_full_upload_dirty = p_world->primitive_bump > 0;
 	}
 
 	p_world->gpu_allocated = true;
@@ -1033,6 +1116,8 @@ void VoxelRTGI::_rebuild_acceleration_structures(WorldState *p_world) {
 	if (!p_world->tlas_dirty || !p_world->gpu_allocated) {
 		return;
 	}
+
+	_sync_primitives_buffer(p_world);
 
 	LocalVector<RID> blas_builds;
 	p_world->tlas_instances_scratch.clear();
@@ -1067,7 +1152,24 @@ void VoxelRTGI::_rebuild_acceleration_structures(WorldState *p_world) {
 		p_world->tlas_instances_scratch.push_back(inst);
 	};
 
+	constexpr uint32_t MAX_UPLOADS_PER_FRAME = 16u;
+	constexpr uint64_t MAX_UPLOAD_BYTES_PER_FRAME = 512u * 1024u;
+	uint32_t uploads_this_frame = 0u;
+	uint64_t upload_bytes_this_frame = 0u;
+	bool has_remaining_pending_chunks = false;
+
 	for (KeyValue<uint64_t, ProxyEntry> &E : p_world->chunks) {
+		if (E.value.pending_gpu_upload) {
+			const uint64_t chunk_bytes = uint64_t(E.value.pending_vertex_bytes.size()) + uint64_t(E.value.pending_index_bytes.size());
+			if (uploads_this_frame == 0u || (uploads_this_frame < MAX_UPLOADS_PER_FRAME && upload_bytes_this_frame + chunk_bytes <= MAX_UPLOAD_BYTES_PER_FRAME)) {
+				_materialize_proxy_entry(E.value);
+				uploads_this_frame++;
+				upload_bytes_this_frame += chunk_bytes;
+			} else {
+				has_remaining_pending_chunks = true;
+				continue;
+			}
+		}
 		enqueue_proxy(E.value, Transform3D(), 0u);
 	}
 
@@ -1108,7 +1210,7 @@ void VoxelRTGI::_rebuild_acceleration_structures(WorldState *p_world) {
 			}
 		}
 		RD::get_singleton()->draw_command_end_label();
-		p_world->tlas_dirty = false;
+		p_world->tlas_dirty = has_remaining_pending_chunks;
 		return;
 	}
 
@@ -1138,7 +1240,7 @@ void VoxelRTGI::_rebuild_acceleration_structures(WorldState *p_world) {
 		RD::get_singleton()->untracked_barrier();
 	}
 	RD::get_singleton()->draw_command_end_label();
-	p_world->tlas_dirty = false;
+	p_world->tlas_dirty = has_remaining_pending_chunks;
 }
 
 void VoxelRTGI::_upload_local_lights_buffer(WorldState *p_world) {
@@ -1866,26 +1968,11 @@ void VoxelRTGI::world_upsert_chunk_proxy(RID p_world, uint64_t p_chunk_key, cons
 	ProxyEntry entry;
 	entry.vertex_count = v_count;
 	entry.index_count = i_count;
-	entry.vertex_buffer = RD::get_singleton()->vertex_buffer_create(p_vertices_bytes.size(), Span<uint8_t>(const_cast<uint8_t *>(p_vertices_bytes.ptr()), p_vertices_bytes.size()), RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
-	entry.index_buffer = RD::get_singleton()->index_buffer_create(i_count, RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(const_cast<uint8_t *>(p_indices_bytes.ptr()), p_indices_bytes.size()), false, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	entry.mat_alloc = _alloc_primitives(world, p_count, reinterpret_cast<const PackedPrimitive *>(p_primitives_bytes.ptr()));
-
-	RD::AccelerationStructureGeometry geom;
-	geom.type = RD::AccelerationStructureGeometry::TYPE_TRIANGLES;
-	geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
-	geom.geometry.triangles.vertex_buffer = entry.vertex_buffer;
-	geom.geometry.triangles.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
-	geom.geometry.triangles.vertex_stride = 12;
-	geom.geometry.triangles.vertex_count = v_count;
-	geom.geometry.triangles.index_buffer = entry.index_buffer;
-	geom.geometry.triangles.index_count = i_count;
-	entry.blas = RD::get_singleton()->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	entry.pending_vertex_bytes = p_vertices_bytes;
+	entry.pending_index_bytes = p_indices_bytes;
+	entry.pending_gpu_upload = true;
 	entry.dirty_blas = true;
-
-	if (entry.blas.is_null()) {
-		_free_proxy_entry(world, entry);
-		return;
-	}
 
 	world->chunks.insert(p_chunk_key, entry);
 	world->tlas_dirty = true;
@@ -2064,7 +2151,7 @@ void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Ve
 			return;
 		}
 		const Vector3i dims = world->config.l0_dims;
-		uint16_t *dst_occ = reinterpret_cast<uint16_t *>(world->cpu_light_occ_masks_bytes.ptrw());
+		uint16_t *dst_occ = world->cpu_light_occ_masks.ptr();
 		uint64_t src_idx = 0;
 		for (int32_t dz = 0; dz < p_box_size.z; dz++) {
 			for (int32_t dy = 0; dy < p_box_size.y; dy++) {
@@ -2084,7 +2171,7 @@ void VoxelRTGI::world_upload_voxel_masks(RID p_world, uint32_t p_level, const Ve
 
 	if (p_level == 0u && world->light_vis_gpu_allocated && !world->has_explicit_light_occ) {
 		const Vector3i dims = world->config.l0_dims;
-		uint16_t *dst_occ = reinterpret_cast<uint16_t *>(world->cpu_light_occ_masks_bytes.ptrw());
+		uint16_t *dst_occ = world->cpu_light_occ_masks.ptr();
 		uint64_t src_idx = 0;
 		for (int32_t dz = 0; dz < p_box_size.z; dz++) {
 			for (int32_t dy = 0; dy < p_box_size.y; dy++) {
@@ -2588,6 +2675,7 @@ void VoxelRTGI::process_pre_opaque(const RenderDataRD *p_render_data, const Ref<
 	}
 
 	_rebuild_acceleration_structures(world);
+	_sync_primitives_buffer(world);
 	_rebuild_light_grid(world);
 	_rebuild_active_and_skyvis_lists(world);
 
@@ -3203,7 +3291,13 @@ void VoxelRTGI::_update_and_dispatch_local_light_vis(WorldState *p_world, LightS
 
 	RD *rd = RD::get_singleton();
 	if (p_world->light_occ_dirty && p_world->light_occ_3d.is_valid()) {
-		rd->texture_update(p_world->light_occ_3d, 0, p_world->cpu_light_occ_masks_bytes);
+		const size_t byte_count = size_t(p_world->cpu_light_occ_masks.size()) * sizeof(uint16_t);
+		Vector<uint8_t> upload_bytes;
+		if (byte_count > 0) {
+			upload_bytes.resize(int64_t(byte_count));
+			memcpy(upload_bytes.ptrw(), p_world->cpu_light_occ_masks.ptr(), byte_count);
+		}
+		rd->texture_update(p_world->light_occ_3d, 0, upload_bytes);
 		p_world->light_occ_dirty = false;
 	}
 

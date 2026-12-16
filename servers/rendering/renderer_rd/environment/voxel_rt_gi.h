@@ -311,6 +311,9 @@ private:
 		uint32_t vertex_count = 0;
 		uint32_t index_count = 0;
 		bool dirty_blas = true;
+		bool pending_gpu_upload = false;
+		PackedByteArray pending_vertex_bytes;
+		PackedByteArray pending_index_bytes;
 	};
 
 	struct LightVisCacheEntry {
@@ -385,6 +388,9 @@ private:
 		RID primitive_buffer;
 		uint32_t primitive_capacity = 0;
 		uint32_t primitive_bump = 0;
+		bool primitive_full_upload_dirty = false;
+		uint32_t primitive_dirty_min = UINT32_MAX;
+		uint32_t primitive_dirty_max_excl = 0;
 		LocalVector<PrimitiveAllocation> primitive_free_list;
 		LocalVector<PackedPrimitive> cpu_primitives;
 
@@ -445,7 +451,7 @@ private:
 
 		// Conservative voxel local light visibility (RT-free).
 		RID light_occ_3d;
-		Vector<uint8_t> cpu_light_occ_masks_bytes;
+		LocalVector<uint16_t> cpu_light_occ_masks;
 		bool light_occ_dirty = false;
 		bool has_explicit_light_occ = false;
 		RID light_vis_meta_buffer;
@@ -549,8 +555,10 @@ private:
 	void _release_world_light_vis_resources(WorldState *p_world);
 	void _release_world_gpu_resources(WorldState *p_world);
 	void _free_proxy_entry(WorldState *p_world, ProxyEntry &p_entry);
+	bool _materialize_proxy_entry(ProxyEntry &p_entry);
 	PrimitiveAllocation _alloc_primitives(WorldState *p_world, uint32_t p_count, const PackedPrimitive *p_data);
 	void _free_primitives(WorldState *p_world, PrimitiveAllocation p_alloc);
+	void _sync_primitives_buffer(WorldState *p_world);
 	void _ensure_world_light_vis_resources(WorldState *p_world);
 	void _ensure_world_gpu_resources(WorldState *p_world);
 	void _rebuild_acceleration_structures(WorldState *p_world);
